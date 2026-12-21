@@ -6,6 +6,7 @@ import json
 import socket
 import struct
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ from collectors.dns_health import (
     probe_resolvers_parallel,
     query_resolver,
 )
-from collectors.providers import DnsRecordObservation, ResolverStatusObservation
+from collectors.providers import DnsRecordObservation, ObservationBatch, ResolverStatusObservation
 from collectors.snapshot import build_snapshot_v3, validate_snapshot_v3
 
 
@@ -250,6 +251,155 @@ class TestDnsWireCodecAndProber(unittest.TestCase):
             self.assertTrue(all(obs.status == "ok" and obs.rtt_ms is not None for obs, _res in probed))
         finally:
             srv.close()
+
+    def test_malformed_rdata_question_mismatch_soa_and_expanded_name(self) -> None:
+        txid, query = build_dns_query("x.lan", "A", txid=0x1234)
+        a_rdata = socket.inet_pton(socket.AF_INET, "192.168.1.20")
+        aaaa_rdata = ipaddress.IPv6Address("fd2f::20").packed
+
+        # Malformed RDATA must be rejected rather than hex-tolerated/truncated.
+        for answers in (
+            [("x.lan", 1, 60, a_rdata[:3])],
+            [("x.lan", 28, 60, aaaa_rdata[:3])],
+            [("x.lan", 16, 60, b"\x05abc")],
+            [("x.lan", 5, 60, encode_dns_name("target.lan") + b"\x00")],
+            [("x.lan", 6, 60, encode_dns_name("ns.lan") + encode_dns_name("host.lan") + b"\x00" * 16)],
+        ):
+            pkt = _build_mock_dns_response(query, answers=answers)
+            with self.assertRaises(DnsWireError):
+                parse_dns_response(pkt, expected_txid=txid)
+
+        # Valid SOA decodes both names + five unsigned 32-bit values.
+        soa_rdata = (
+            encode_dns_name("ns.lan")
+            + encode_dns_name("host.lan")
+            + struct.pack("!IIIII", 2026122101, 3600, 600, 604800, 60)
+        )
+        soa_pkt = _build_mock_dns_response(query, answers=[("x.lan", 6, 300, soa_rdata)])
+        parsed = parse_dns_response(soa_pkt, expected_txid=txid)
+        self.assertEqual(parsed.answers[0].rtype, "SOA")
+        self.assertEqual(parsed.answers[0].value, "ns.lan host.lan 2026122101 3600 600 604800 60")
+
+        # Expanded name >255 wire octets is rejected.
+        oversized = b"\x00" * 12 + b"".join(b"\x3f" + b"a" * 63 for _ in range(5)) + b"\x00"
+        with self.assertRaises(DnsWireError):
+            decode_dns_name(oversized, 12)
+
+        # Response containing a different question (same TXID) is rejected.
+        def build_response(
+            pkt: bytes,
+            *,
+            qname_override: str | None = None,
+            qtype_override: int | None = None,
+            answer_owner: str | None = None,
+            answer_class: int = 1,
+        ) -> bytes:
+            resp_id = struct.unpack("!H", pkt[:2])[0]
+            actual_qname, q_end = decode_dns_name(pkt, 12)
+            actual_qtype = struct.unpack("!H", pkt[q_end : q_end + 2])[0]
+            qn = qname_override or actual_qname
+            qt = qtype_override if qtype_override is not None else actual_qtype
+            owner = answer_owner or qn
+            header = struct.pack("!HHHHHH", resp_id, 0x8180, 1, 1, 0, 0)
+            question = encode_dns_name(qn) + struct.pack("!HH", qt, 1)
+            rdata = socket.inet_pton(socket.AF_INET, "192.168.1.20")
+            answer = encode_dns_name(owner) + struct.pack("!HHIH", 1, answer_class, 60, 4) + rdata
+            return header + question + answer
+
+        def responder(pkt: bytes, transport: str) -> bytes:
+            qname_orig, q_end = decode_dns_name(pkt, 12)
+            if qname_orig == "mismatch.lan":
+                return build_response(pkt, qname_override="other.lan")
+            if qname_orig == "unrelated.lan":
+                return build_response(pkt, answer_owner="other.lan")
+            if qname_orig == "nonin.lan":
+                return build_response(pkt, answer_class=3)
+            if qname_orig == "trunc.lan" and transport == "udp":
+                resp_id = struct.unpack("!H", pkt[:2])[0]
+                qbytes = pkt[12 : q_end + 4]
+                # TC=1 with an incomplete final RR body that must trigger TCP fallback.
+                return (
+                    struct.pack("!HHHHHH", resp_id, 0x8380, 1, 1, 0, 0)
+                    + qbytes
+                    + b"\xc0\x0c\x00\x01\x00\x01\x00\x00"
+                )
+            if qname_orig == "trunc.lan" and transport == "tcp":
+                return _build_mock_dns_response(
+                    pkt,
+                    answers=[("trunc.lan", 1, 60, socket.inet_pton(socket.AF_INET, "192.168.1.99"))],
+                )
+            return _build_mock_dns_response(pkt, answers=[(qname_orig, 1, 60, a_rdata)])
+
+        srv = _LoopbackDnsServer(responder).start()
+        try:
+            r_mis = query_resolver("127.0.0.1", "mismatch.lan", "A", port=srv.port, timeout_s=0.5)
+            self.assertFalse(r_mis.ok)
+            self.assertEqual(r_mis.status, "malformed")
+            r_unrel = query_resolver("127.0.0.1", "unrelated.lan", "A", port=srv.port, timeout_s=0.5)
+            self.assertTrue(r_unrel.ok)
+            self.assertEqual(r_unrel.answers, ())
+            r_nonin = query_resolver("127.0.0.1", "nonin.lan", "A", port=srv.port, timeout_s=0.5)
+            self.assertTrue(r_nonin.ok)
+            self.assertEqual(r_nonin.answers, ())
+            r_trunc = query_resolver("127.0.0.1", "trunc.lan", "A", port=srv.port, timeout_s=1.0)
+            self.assertTrue(r_trunc.ok)
+            self.assertEqual(r_trunc.transport, "tcp")
+            self.assertEqual(r_trunc.answers, ("192.168.1.99",))
+        finally:
+            srv.close()
+
+        # Non-numeric resolver hosts and invalid ports are rejected without getaddrinfo.
+        r_bad_ip = query_resolver("localhost", "x.lan", "A", timeout_s=0.2)
+        self.assertFalse(r_bad_ip.ok)
+        self.assertEqual(r_bad_ip.status, "malformed")
+        r_bad_port = query_resolver("127.0.0.1", "x.lan", "A", port=0, timeout_s=0.2)
+        self.assertFalse(r_bad_port.ok)
+
+    def test_tcp_absolute_deadline_bounds_slow_trickle(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+
+        def serve() -> None:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(0.5)
+                    try:
+                        hdr = conn.recv(2)
+                        if len(hdr) == 2:
+                            ln = struct.unpack("!H", hdr)[0]
+                            conn.recv(ln)
+                    except OSError:
+                        pass
+                    try:
+                        conn.sendall(struct.pack("!H", 100))
+                        for _ in range(20):
+                            if stop.is_set():
+                                break
+                            conn.sendall(b"\x00")
+                            time.sleep(0.08)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            t0 = time.monotonic()
+            result = query_resolver("127.0.0.1", "slow.lan", "A", port=port, timeout_s=0.3, use_tcp=True)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(result.ok)
+            self.assertEqual(result.status, "timeout")
+            self.assertLess(elapsed, 1.0)
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=1.0)
 
 
 class TestComputeDnsDiffs(unittest.TestCase):
@@ -505,7 +655,7 @@ class TestComputeDnsDiffs(unittest.TestCase):
             records,
             self._base_resolvers(),
             self._base_hosts(),
-            {"pihole:suji": "ok", "pihole:aka": "ok"},
+            {"pihole:suji": "ok", "pihole:aka": "ok", "local:network": "ok"},
             managed_subnets=["192.168.1.0/24"],
         )
         by_owner = {d["owner"]: d for d in report.diffs}
@@ -566,6 +716,188 @@ class TestComputeDnsDiffs(unittest.TestCase):
         required_diff_keys = set(demo["dnsDiffs"][0].keys())
         for diff in report.diffs:
             self.assertTrue(required_diff_keys.issubset(diff.keys()), f"missing keys: {required_diff_keys - set(diff.keys())}")
+
+
+    def test_partial_coverage_pauses_but_stats_only_batch_complete_can_compare(self) -> None:
+        records = [
+            {"owner": "deba.lan", "type": "A", "value": "192.168.1.176", "sourceId": "pihole:suji"},
+            {"owner": "deba.lan", "type": "A", "value": "192.168.1.176", "sourceId": "pihole:aka"},
+        ]
+        paused = compute_dns_diffs(
+            records,
+            self._base_resolvers(),
+            self._base_hosts(),
+            {"pihole:suji": "ok", "pihole:aka": "partial"},
+        )
+        self.assertTrue(paused.paused)
+        self.assertEqual(paused.diffs, [])
+
+        ts = "2026-12-21T15:00:00Z"
+        stats_only_batch = ObservationBatch(
+            source_id="pihole:aka",
+            provider_kind="dns",
+            started_at=ts,
+            finished_at=ts,
+            status="partial",
+            metadata={"dnsRecordCoverage": {"complete": True, "failedEndpoints": [], "validated": True}},
+        )
+        resolvers = self._base_resolvers()
+        resolvers[1]["status"] = "partial"
+        ok = compute_dns_diffs(
+            records,
+            resolvers,
+            self._base_hosts(),
+            [{"sourceId": "pihole:suji", "status": "ok"}, stats_only_batch],
+        )
+        self.assertFalse(ok.paused)
+        self.assertEqual(ok.agree_count, 1)
+        self.assertEqual(ok.diffs, [])
+
+    def test_same_address_ports_and_provider_order_are_order_independent(self) -> None:
+        records = [
+            {"owner": "deba.lan", "type": "A", "value": "192.168.1.176", "sourceId": "pihole:suji"},
+            {"owner": "deba.lan", "type": "A", "value": "192.168.1.176", "sourceId": "pihole:aka"},
+        ]
+        local = {"id": "resolver:192.168.1.7", "name": "local-dns", "address": "192.168.1.7", "port": 53, "sourceId": "local:dns", "status": "ok"}
+        suji = {"id": "resolver:192.168.1.7", "name": "suji", "address": "192.168.1.7", "port": 53, "sourceId": "pihole:suji", "status": "ok"}
+        aka = {"id": "resolver:192.168.1.11", "name": "aka", "address": "192.168.1.11", "port": 53, "sourceId": "pihole:aka", "status": "ok"}
+        statuses = {"local:dns": "ok", "pihole:suji": "ok", "pihole:aka": "ok"}
+        for order in ([suji, local, aka], [local, suji, aka]):
+            report = compute_dns_diffs(records, order, self._base_hosts(), statuses)
+            self.assertFalse(report.paused)
+            self.assertEqual(report.agree_count, 1)
+            self.assertEqual(report.differ_count, 0)
+            self.assertEqual(report.diffs, [])
+
+        port_records = [
+            {"owner": "nas.lan", "type": "A", "value": "192.168.1.20", "sourceId": "pihole:portA"},
+            {"owner": "nas.lan", "type": "A", "value": "192.168.1.21", "sourceId": "pihole:portB"},
+        ]
+        r_a = {"id": "resolver:192.168.1.7", "name": "a", "address": "192.168.1.7", "port": 5353, "sourceId": "pihole:portA", "status": "ok"}
+        r_b = {"id": "resolver:192.168.1.7", "name": "b", "address": "192.168.1.7", "port": 5354, "sourceId": "pihole:portB", "status": "ok"}
+        report_ports = compute_dns_diffs(
+            port_records, [r_a, r_b], None, {"pihole:portA": "ok", "pihole:portB": "ok"}
+        )
+        self.assertEqual(report_ports.differ_count, 1)
+        diff = next(d for d in report_ports.diffs if d["owner"] == "nas.lan")
+        self.assertEqual(len(diff["resolvers"]), 2)
+        self.assertEqual(
+            sorted(tuple(v["answers"]) for v in diff["resolvers"].values()),
+            [("192.168.1.20",), ("192.168.1.21",)],
+        )
+
+    def test_learned_records_and_unresolved_external_cnames_do_not_emit_incidents(self) -> None:
+        learned = [
+            {"owner": "homeassistant.lan", "type": "A", "value": "192.168.1.178", "sourceId": "pihole:suji", "origin": "learned"},
+        ]
+        report = compute_dns_diffs(
+            learned,
+            self._base_resolvers(),
+            self._base_hosts(),
+            {"pihole:suji": "ok", "pihole:aka": "ok", "local:network": "ok"},
+        )
+        self.assertEqual(report.diffs, [])
+        self.assertEqual(report.incidents, [])
+
+        ext_records = [
+            {"owner": "ext.lan", "type": "CNAME", "value": "example.com", "sourceId": "pihole:suji"},
+            {"owner": "ext.lan", "type": "CNAME", "value": "example.com", "sourceId": "pihole:aka"},
+        ]
+        no_resolver = compute_dns_diffs(
+            ext_records,
+            self._base_resolvers(),
+            self._base_hosts(),
+            {"pihole:suji": "ok", "pihole:aka": "ok"},
+        )
+        self.assertEqual(no_resolver.diffs, [])
+
+        def broken_external(name: str):
+            raise RuntimeError("lookup failed")
+
+        raised = compute_dns_diffs(
+            ext_records,
+            self._base_resolvers(),
+            self._base_hosts(),
+            {"pihole:suji": "ok", "pihole:aka": "ok"},
+            external_resolver=broken_external,
+        )
+        self.assertEqual(raised.diffs, [])
+
+    def test_dangling_requires_network_coverage_and_ignores_unresolved_or_expired_evidence(self) -> None:
+        records = [
+            {"owner": "oldbox.lan", "type": "A", "value": "192.168.1.250", "sourceId": "pihole:suji"},
+            {"owner": "oldbox.lan", "type": "A", "value": "192.168.1.250", "sourceId": "pihole:aka"},
+        ]
+        base_status = {"pihole:suji": "ok", "pihole:aka": "ok"}
+
+        missing_status = compute_dns_diffs(
+            records, self._base_resolvers(), self._base_hosts(), base_status,
+            managed_subnets=["192.168.1.0/24"],
+        )
+        self.assertEqual(missing_status.diffs, [])
+        no_inventory = compute_dns_diffs(
+            records, self._base_resolvers(), None, {**base_status, "local:network": "ok"},
+            managed_subnets=["192.168.1.0/24"],
+        )
+        self.assertEqual(no_inventory.diffs, [])
+        resolver_only_subnet = compute_dns_diffs(
+            records,
+            self._base_resolvers(),
+            [{"id": "host:other", "primaryIp": "10.0.0.5"}],
+            {**base_status, "local:network": "ok"},
+        )
+        self.assertEqual(resolver_only_subnet.diffs, [])
+
+        hosts = [{"id": "host:other", "primaryIp": "192.168.1.20"}]
+        unresolved = compute_dns_diffs(
+            records,
+            self._base_resolvers(),
+            hosts,
+            {**base_status, "local:network": "ok"},
+            managed_subnets=["192.168.1.0/24"],
+            neighbors=[
+                {"ip": "192.168.1.250", "states": ["FAILED"]},
+                {"ip": "192.168.1.250", "states": ["INCOMPLETE"]},
+            ],
+        )
+        by_owner = {d["owner"]: d for d in unresolved.diffs}
+        self.assertIn("oldbox.lan", by_owner)
+        self.assertEqual(by_owner["oldbox.lan"]["anomalyKind"], "DNS_DANGLING_A_AAAA")
+
+        expired = compute_dns_diffs(
+            records,
+            self._base_resolvers(),
+            hosts,
+            {**base_status, "local:network": "ok"},
+            observed_at="2026-12-21T15:00:00Z",
+            managed_subnets=["192.168.1.0/24"],
+            leases=[{"ip": "192.168.1.250", "isStatic": False, "expiresAt": "2020-01-01T00:00:00Z"}],
+        )
+        self.assertIn("oldbox.lan", {d["owner"] for d in expired.diffs})
+        active_lease = compute_dns_diffs(
+            records,
+            self._base_resolvers(),
+            hosts,
+            {**base_status, "local:network": "ok"},
+            observed_at="2026-12-21T15:00:00Z",
+            managed_subnets=["192.168.1.0/24"],
+            leases=[{"ip": "192.168.1.250", "isStatic": False, "expiresAt": "2030-01-01T00:00:00Z"}],
+        )
+        self.assertEqual(active_lease.diffs, [])
+        resolved_neighbor = compute_dns_diffs(
+            records,
+            self._base_resolvers(),
+            hosts,
+            {**base_status, "local:network": "ok"},
+            managed_subnets=["192.168.1.0/24"],
+            neighbors=[{"ip": "192.168.1.250", "mac": "aa:bb:cc:dd:ee:ff", "states": ["REACHABLE"]}],
+        )
+        self.assertEqual(resolved_neighbor.diffs, [])
+
+    def test_wildcard_docstring_states_project_policy(self) -> None:
+        from collectors import dns_health
+
+        self.assertIn("not full RFC 4592", dns_health.match_single_label_wildcard.__doc__ or "")
 
 
 if __name__ == "__main__":

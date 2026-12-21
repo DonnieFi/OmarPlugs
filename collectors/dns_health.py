@@ -11,8 +11,10 @@ Provides:
      and actual canonical answer sets against any resolver (e.g. suji, aka).
   2. Effective-resolution ``compute_dns_diffs(...)`` engine:
      - Computes effective answers per ``(owner_fqdn, resolver/source)`` following
-       exact A/AAAA, CNAME chains (max depth 8, loop detection), and RFC 4592
-       single-label wildcards (``*.lan`` matches ``git.lan``, NOT ``a.b.lan``).
+       exact A/AAAA and CNAME chains (max depth 8, loop detection). Wildcard
+       matching implements a project single-label policy (``*.lan`` matches
+       ``git.lan``, NOT ``a.b.lan`` or the apex) rather than full RFC 4592
+       closest-encloser synthesis.
      - Excludes ``enabled=False`` records from effective answers while retaining
        them as configured-disabled.
      - Separates effective drift / ``DNS_CONFLICT`` (error/warn) from
@@ -28,15 +30,17 @@ Provides:
 from __future__ import annotations
 
 import ipaddress
+import math
 import secrets
 import socket
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
 
-from collectors.identity import normalize_fqdn, normalize_ip, sanitize_plain_text
+from collectors.identity import normalize_fqdn, normalize_ip, normalize_mac, sanitize_plain_text
 from collectors.providers import (
     ClientObservation,
     DhcpLeaseObservation,
@@ -82,9 +86,13 @@ RCODE_NAMES: dict[int, str] = {
 
 QCLASS_IN = 1
 MAX_DNS_POINTER_JUMPS = 64
+MAX_DNS_NAME_WIRE_LEN = 255
 MAX_CNAME_DEPTH = 8
 MAX_UDP_PACKET_BYTES = 4096
-HEALTHY_SOURCE_STATUSES: frozenset[str] = frozenset({"ok", "partial"})
+MAX_TCP_PACKET_BYTES = 65535
+# Only an "ok" source is sufficient evidence for cross-resolver comparison.
+# "partial" means at least one collection endpoint failed or coverage is unknown.
+HEALTHY_SOURCE_STATUSES: frozenset[str] = frozenset({"ok"})
 
 
 class DnsWireError(ValueError):
@@ -186,7 +194,7 @@ def encode_dns_name(name: str) -> bytes:
         out.append(len(encoded))
         out.extend(encoded)
     out.append(0)
-    if len(out) > 255:
+    if len(out) > MAX_DNS_NAME_WIRE_LEN:
         raise DnsWireError(f"encoded DNS name exceeds 255 bytes: {fqdn!r}")
     return bytes(out)
 
@@ -202,6 +210,7 @@ def decode_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
     end_offset: int | None = None
     visited_pointers: set[int] = set()
     jumps = 0
+    expanded_wire_len = 1  # terminating root octet
 
     while True:
         if pos >= length:
@@ -215,8 +224,10 @@ def decode_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
             if pos + 1 >= length:
                 raise DnsWireError("truncated DNS compression pointer")
             ptr = ((tag & 0x3F) << 8) | packet[pos + 1]
-            if ptr >= length:
-                raise DnsWireError(f"DNS compression pointer out of bounds: {ptr}")
+            if ptr >= length or ptr < 12:
+                raise DnsWireError(f"invalid DNS compression pointer target: {ptr}")
+            if ptr >= pos:
+                raise DnsWireError(f"invalid forward/self DNS compression pointer at offset {pos}")
             if ptr in visited_pointers:
                 raise DnsWireError(f"DNS compression pointer loop at offset {ptr}")
             visited_pointers.add(ptr)
@@ -232,6 +243,9 @@ def decode_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
         label_end = pos + 1 + tag
         if label_end > length:
             raise DnsWireError("truncated DNS label in packet")
+        expanded_wire_len += 1 + tag
+        if expanded_wire_len > MAX_DNS_NAME_WIRE_LEN:
+            raise DnsWireError("expanded DNS name exceeds 255 wire octets")
         labels.append(packet[pos + 1 : label_end].decode("ascii", errors="replace"))
         pos = label_end
         if len(labels) > 128:
@@ -252,7 +266,8 @@ def _resolve_qtype_code(qtype: str | int) -> tuple[int, str]:
         return QTYPE_MAP[name], name
     if name.startswith("TYPE") and name[4:].isdigit():
         code = int(name[4:])
-        return code, name
+        if 0 <= code <= 65535:
+            return code, name
     raise DnsWireError(f"unsupported QTYPE: {qtype!r}")
 
 
@@ -273,37 +288,72 @@ def build_dns_query(
 
 
 def _decode_rdata(packet: bytes, rtype_code: int, rdata_offset: int, rdlength: int) -> str:
-    rdata = packet[rdata_offset : rdata_offset + rdlength]
-    if rtype_code == 1 and rdlength == 4:  # A
+    rdata_end = rdata_offset + rdlength
+    if rdata_end > len(packet):
+        raise DnsWireError("DNS RDATA extends past packet end")
+    rdata = packet[rdata_offset:rdata_end]
+    if rtype_code == 1:  # A
+        if rdlength != 4:
+            raise DnsWireError(f"invalid A RDATA length: {rdlength}")
         return socket.inet_ntop(socket.AF_INET, rdata)
-    if rtype_code == 28 and rdlength == 16:  # AAAA
+    if rtype_code == 28:  # AAAA
+        if rdlength != 16:
+            raise DnsWireError(f"invalid AAAA RDATA length: {rdlength}")
         return str(ipaddress.IPv6Address(rdata))
     if rtype_code in (2, 5, 12):  # NS, CNAME, PTR
-        target, _ = decode_dns_name(packet, rdata_offset)
+        target, name_end = decode_dns_name(packet, rdata_offset)
+        if name_end != rdata_end:
+            raise DnsWireError("DNS name RDATA boundary mismatch")
         return target
     if rtype_code == 16:  # TXT
-        pos = 0
+        pos = rdata_offset
         chunks: list[str] = []
-        while pos < rdlength:
-            slen = rdata[pos]
+        while pos < rdata_end:
+            slen = packet[pos]
             pos += 1
-            end = min(rdlength, pos + slen)
-            chunks.append(rdata[pos:end].decode("utf-8", errors="replace"))
-            pos = end
+            if pos + slen > rdata_end:
+                raise DnsWireError("TXT chunk exceeds remaining RDATA")
+            chunks.append(packet[pos : pos + slen].decode("utf-8", errors="replace"))
+            pos += slen
+        if pos != rdata_end:
+            raise DnsWireError("TXT RDATA boundary mismatch")
         return sanitize_plain_text("".join(chunks))
-    if rtype_code == 15 and rdlength >= 3:  # MX
-        pref = struct.unpack("!H", rdata[:2])[0]
-        exchange, _ = decode_dns_name(packet, rdata_offset + 2)
+    if rtype_code == 15:  # MX
+        if rdlength < 3:
+            raise DnsWireError("MX RDATA too short")
+        pref = struct.unpack("!H", packet[rdata_offset : rdata_offset + 2])[0]
+        exchange, name_end = decode_dns_name(packet, rdata_offset + 2)
+        if name_end != rdata_end:
+            raise DnsWireError("MX exchange name exceeds RDATA boundary")
         return f"{pref} {exchange}"
-    if rtype_code == 33 and rdlength >= 7:  # SRV
-        prio, weight, port = struct.unpack("!HHH", rdata[:6])
-        target, _ = decode_dns_name(packet, rdata_offset + 6)
+    if rtype_code == 33:  # SRV
+        if rdlength < 7:
+            raise DnsWireError("SRV RDATA too short")
+        prio, weight, port = struct.unpack("!HHH", packet[rdata_offset : rdata_offset + 6])
+        target, name_end = decode_dns_name(packet, rdata_offset + 6)
+        if name_end != rdata_end:
+            raise DnsWireError("SRV target name exceeds RDATA boundary")
         return f"{prio} {weight} {port} {target}"
+    if rtype_code == 6:  # SOA
+        mname, pos = decode_dns_name(packet, rdata_offset)
+        if pos > rdata_end:
+            raise DnsWireError("SOA mname exceeds RDATA boundary")
+        rname, pos = decode_dns_name(packet, pos)
+        if pos + 20 != rdata_end:
+            raise DnsWireError("SOA RDATA length mismatch")
+        serial, refresh, retry, expire, minimum = struct.unpack("!IIIII", packet[pos : pos + 20])
+        return f"{mname} {rname} {serial} {refresh} {retry} {expire} {minimum}"
     return rdata.hex()
 
 
-def parse_dns_response(packet: bytes, *, expected_txid: int | None = None) -> DnsWireResponse:
-    """Parse an RFC 1035 DNS response packet safely."""
+def _parse_dns_prefix(
+    packet: bytes,
+    *,
+    expected_txid: int | None = None,
+    expected_question: tuple[str, str | int] | None = None,
+    expected_qclass: int | None = None,
+    expected_opcode: int | None = None,
+) -> tuple[dict[str, Any], list[tuple[str, int, int]], int]:
     if len(packet) < 12:
         raise DnsWireError(f"DNS response too short ({len(packet)} bytes)")
     txid, flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", packet[:12])
@@ -312,6 +362,9 @@ def parse_dns_response(packet: bytes, *, expected_txid: int | None = None) -> Dn
     qr = (flags >> 15) & 0x1
     if qr != 1:
         raise DnsWireError("DNS packet is not a response (QR=0)")
+    opcode = (flags >> 11) & 0x0F
+    if expected_opcode is not None and opcode != expected_opcode:
+        raise DnsWireError(f"DNS response opcode mismatch: expected {expected_opcode}, got {opcode}")
 
     aa = bool((flags >> 10) & 0x1)
     truncated = bool((flags >> 9) & 0x1)
@@ -321,14 +374,69 @@ def parse_dns_response(packet: bytes, *, expected_txid: int | None = None) -> Dn
     rcode_name = RCODE_NAMES.get(rcode, f"RCODE_{rcode}")
 
     offset = 12
-    questions: list[tuple[str, str]] = []
+    qcodes: list[tuple[str, int, int]] = []
     for _ in range(qdcount):
         qname, offset = decode_dns_name(packet, offset)
         if offset + 4 > len(packet):
             raise DnsWireError("truncated DNS question section")
-        qtype_code, _qclass = struct.unpack("!HH", packet[offset : offset + 4])
+        qtype_code, qclass = struct.unpack("!HH", packet[offset : offset + 4])
         offset += 4
-        questions.append((qname, QTYPE_NAMES.get(qtype_code, f"TYPE{qtype_code}")))
+        qcodes.append((qname, qtype_code, qclass))
+
+    if expected_question is not None:
+        exp_name_raw, exp_type = expected_question
+        exp_name = normalize_fqdn(exp_name_raw) or str(exp_name_raw).strip().lower().rstrip(".")
+        if isinstance(exp_type, int):
+            exp_type_code = exp_type
+        else:
+            code, _ = _resolve_qtype_code(exp_type)
+            exp_type_code = code
+        if len(qcodes) != 1:
+            raise DnsWireError("DNS response question count does not match query")
+        qn, qt, qc = qcodes[0]
+        if qn != exp_name or qt != exp_type_code:
+            raise DnsWireError("DNS response question does not match submitted query")
+        effective_qclass = QCLASS_IN if expected_qclass is None else expected_qclass
+        if qc != effective_qclass:
+            raise DnsWireError("DNS response question class does not match IN query")
+
+    header = {
+        "txid": txid,
+        "aa": aa,
+        "truncated": truncated,
+        "rd": rd,
+        "ra": ra,
+        "rcode": rcode,
+        "rcode_name": rcode_name,
+        "ancount": ancount,
+        "nscount": nscount,
+        "arcount": arcount,
+        "opcode": opcode,
+        "qdcount": qdcount,
+    }
+    return header, qcodes, offset
+
+
+def parse_dns_response(
+    packet: bytes,
+    *,
+    expected_txid: int | None = None,
+    expected_question: tuple[str, str | int] | None = None,
+    expected_qclass: int | None = None,
+    expected_opcode: int | None = None,
+) -> DnsWireResponse:
+    """Parse an RFC 1035 DNS response packet safely."""
+    header, qcodes, offset = _parse_dns_prefix(
+        packet,
+        expected_txid=expected_txid,
+        expected_question=expected_question,
+        expected_qclass=expected_qclass,
+        expected_opcode=expected_opcode,
+    )
+    questions = tuple(
+        (qname, QTYPE_NAMES.get(qtype_code, f"TYPE{qtype_code}"))
+        for qname, qtype_code, _qclass in qcodes
+    )
 
     def _read_rrs(count: int, section: str) -> list[DnsWireRecord]:
         nonlocal offset
@@ -342,7 +450,6 @@ def parse_dns_response(packet: bytes, *, expected_txid: int | None = None) -> Dn
             if offset + rdlength > len(packet):
                 raise DnsWireError(f"truncated DNS {section} RDATA")
             rtype_name = QTYPE_NAMES.get(rtype_code, f"TYPE{rtype_code}")
-            # Skip EDNS0 OPT pseudo-records (type 41) in additional section
             if rtype_code != 41:
                 value = _decode_rdata(packet, rtype_code, offset, rdlength)
                 out.append(
@@ -358,44 +465,66 @@ def parse_dns_response(packet: bytes, *, expected_txid: int | None = None) -> Dn
             offset += rdlength
         return out
 
-    answers = _read_rrs(ancount, "answer")
-    authorities = _read_rrs(nscount, "authority")
-    additionals = _read_rrs(arcount, "additional")
+    answers = _read_rrs(int(header["ancount"]), "answer")
+    authorities = _read_rrs(int(header["nscount"]), "authority")
+    additionals = _read_rrs(int(header["arcount"]), "additional")
 
     return DnsWireResponse(
-        txid=txid,
-        rcode=rcode,
-        rcode_name=rcode_name,
-        aa=aa,
-        truncated=truncated,
-        rd=rd,
-        ra=ra,
-        questions=tuple(questions),
+        txid=int(header["txid"]),
+        rcode=int(header["rcode"]),
+        rcode_name=str(header["rcode_name"]),
+        aa=bool(header["aa"]),
+        truncated=bool(header["truncated"]),
+        rd=bool(header["rd"]),
+        ra=bool(header["ra"]),
+        questions=questions,
         answers=tuple(answers),
         authorities=tuple(authorities),
         additionals=tuple(additionals),
     )
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _recv_exact(sock: socket.socket, n: int, *, deadline: float) -> bytes:
     buf = bytearray()
     while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("DNS TCP receive deadline exceeded")
+        sock.settimeout(remaining)
+        try:
+            chunk = sock.recv(n - len(buf))
+        except InterruptedError:
+            continue
         if not chunk:
             raise EOFError("TCP DNS peer closed connection before full message arrived")
         buf.extend(chunk)
     return bytes(buf)
 
 
-def _send_udp_query(server_ip: str, port: int, packet: bytes, txid: int, timeout_s: float) -> bytes:
+def _send_udp_query(
+    server_ip: str,
+    port: int,
+    packet: bytes,
+    txid: int,
+    timeout_s: float,
+    *,
+    deadline: float | None = None,
+) -> bytes:
     family = socket.AF_INET6 if ":" in server_ip else socket.AF_INET
-    deadline = time.monotonic() + timeout_s
+    end = deadline if deadline is not None else time.monotonic() + timeout_s
     with socket.socket(family, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(timeout_s)
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("UDP DNS query timed out")
+        sock.settimeout(remaining)
         sock.connect((server_ip, port))
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("UDP DNS query timed out")
+        sock.settimeout(remaining)
         sock.sendall(packet)
         while True:
-            remaining = deadline - time.monotonic()
+            remaining = end - time.monotonic()
             if remaining <= 0:
                 raise socket.timeout("UDP DNS query timed out")
             sock.settimeout(remaining)
@@ -404,17 +533,78 @@ def _send_udp_query(server_ip: str, port: int, packet: bytes, txid: int, timeout
                 return data
 
 
-def _send_tcp_query(server_ip: str, port: int, packet: bytes, timeout_s: float) -> bytes:
+def _send_tcp_query(
+    server_ip: str,
+    port: int,
+    packet: bytes,
+    timeout_s: float,
+    *,
+    deadline: float | None = None,
+) -> bytes:
     family = socket.AF_INET6 if ":" in server_ip else socket.AF_INET
+    end = deadline if deadline is not None else time.monotonic() + timeout_s
     with socket.socket(family, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout_s)
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("TCP DNS query timed out")
+        sock.settimeout(remaining)
         sock.connect((server_ip, port))
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("TCP DNS query timed out")
+        sock.settimeout(remaining)
         sock.sendall(struct.pack("!H", len(packet)) + packet)
-        length_prefix = _recv_exact(sock, 2)
+        length_prefix = _recv_exact(sock, 2, deadline=end)
         msg_len = struct.unpack("!H", length_prefix)[0]
         if msg_len < 12:
             raise DnsWireError(f"TCP DNS response length too small: {msg_len}")
-        return _recv_exact(sock, msg_len)
+        if msg_len > MAX_TCP_PACKET_BYTES:
+            raise DnsWireError(f"TCP DNS response length too large: {msg_len}")
+        return _recv_exact(sock, msg_len, deadline=end)
+
+
+def _extract_reachable_answers(
+    parsed: DnsWireResponse,
+    qname: str,
+    qtype_name: str,
+) -> tuple[tuple[str, ...], tuple[DnsWireRecord, ...]]:
+    in_answers = [rr for rr in parsed.answers if rr.rclass == QCLASS_IN]
+    cname_targets: dict[str, list[str]] = {}
+    for rr in in_answers:
+        if rr.rtype == "CNAME":
+            owner = normalize_fqdn(rr.name) or rr.name.lower()
+            target = normalize_fqdn(rr.value) or rr.value.lower()
+            cname_targets.setdefault(owner, []).append(target)
+
+    reachable: set[str] = set()
+    stack = [normalize_fqdn(qname) or qname.lower()]
+    steps = 0
+    while stack and steps < 256:
+        steps += 1
+        cur = stack.pop()
+        if cur in reachable:
+            continue
+        reachable.add(cur)
+        for target in cname_targets.get(cur, []):
+            if target not in reachable:
+                stack.append(target)
+
+    def _reachable_records() -> list[DnsWireRecord]:
+        return [
+            rr
+            for rr in in_answers
+            if (normalize_fqdn(rr.name) or rr.name.lower()) in reachable
+        ]
+
+    reachable_recs = _reachable_records()
+    if qtype_name == "ANY":
+        matching = [rr.value for rr in reachable_recs]
+    else:
+        matching = [rr.value for rr in reachable_recs if rr.rtype == qtype_name]
+        if not matching and qtype_name != "CNAME":
+            # Preserve CNAME target if resolver returned only a CNAME without glue.
+            matching = [rr.value for rr in reachable_recs if rr.rtype == "CNAME"]
+    return tuple(sorted(set(matching))), tuple(reachable_recs)
 
 
 def query_resolver(
@@ -437,26 +627,107 @@ def query_resolver(
     target_ip = nip.ip if nip else sanitize_plain_text(server_ip)
     qtype_code, qtype_name = _resolve_qtype_code(qtype)
     norm_qname = normalize_fqdn(qname) or sanitize_plain_text(qname)
-    txid, packet = build_dns_query(norm_qname, qtype_code)
-
     transport = "tcp" if use_tcp else "udp"
+
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError):
+        port_num = 0
+    timeout_val = float(timeout_s) if isinstance(timeout_s, (int, float)) else 0.0
+    if (
+        nip is None
+        or not (1 <= port_num <= 65535)
+        or not math.isfinite(timeout_val)
+        or timeout_val <= 0
+    ):
+        return DnsQueryResult(
+            server_ip=target_ip,
+            port=port_num,
+            qname=norm_qname,
+            qtype=qtype_name,
+            ok=False,
+            status="malformed",
+            rcode=None,
+            rcode_name=None,
+            answers=(),
+            records=(),
+            rtt_ms=None,
+            transport=transport,
+            error="invalid resolver IP address, port, or timeout",
+            observed_at=ts,
+        )
+
+    txid, packet = build_dns_query(norm_qname, qtype_code)
+    deadline = time.monotonic() + timeout_val
+    expected_question = (norm_qname, qtype_code)
     t0 = time.perf_counter()
     try:
         if use_tcp:
-            raw_resp = _send_tcp_query(target_ip, int(port), packet, float(timeout_s))
-            parsed = parse_dns_response(raw_resp, expected_txid=txid)
+            raw_resp = _send_tcp_query(target_ip, port_num, packet, timeout_val, deadline=deadline)
+            parsed = parse_dns_response(
+                raw_resp,
+                expected_txid=txid,
+                expected_question=expected_question,
+                expected_qclass=QCLASS_IN,
+                expected_opcode=0,
+            )
         else:
-            raw_resp = _send_udp_query(target_ip, int(port), packet, txid, float(timeout_s))
-            parsed = parse_dns_response(raw_resp, expected_txid=txid)
-            if parsed.truncated and fallback_tcp:
-                transport = "tcp"
-                raw_resp = _send_tcp_query(target_ip, int(port), packet, float(timeout_s))
-                parsed = parse_dns_response(raw_resp, expected_txid=txid)
+            raw_resp = _send_udp_query(target_ip, port_num, packet, txid, timeout_val, deadline=deadline)
+            header, qcodes, _off = _parse_dns_prefix(
+                raw_resp,
+                expected_txid=txid,
+                expected_question=expected_question,
+                expected_qclass=QCLASS_IN,
+                expected_opcode=0,
+            )
+            if header["truncated"]:
+                if fallback_tcp:
+                    transport = "tcp"
+                    tcp_resp = _send_tcp_query(target_ip, port_num, packet, timeout_val, deadline=deadline)
+                    parsed = parse_dns_response(
+                        tcp_resp,
+                        expected_txid=txid,
+                        expected_question=expected_question,
+                        expected_qclass=QCLASS_IN,
+                        expected_opcode=0,
+                    )
+                else:
+                    try:
+                        parsed = parse_dns_response(
+                            raw_resp,
+                            expected_txid=txid,
+                            expected_question=expected_question,
+                            expected_qclass=QCLASS_IN,
+                            expected_opcode=0,
+                        )
+                    except DnsWireError:
+                        parsed = DnsWireResponse(
+                            txid=txid,
+                            rcode=int(header["rcode"]),
+                            rcode_name=str(header["rcode_name"]),
+                            aa=bool(header["aa"]),
+                            truncated=True,
+                            rd=bool(header["rd"]),
+                            ra=bool(header["ra"]),
+                            questions=tuple(
+                                (qname, QTYPE_NAMES.get(qt, f"TYPE{qt}"))
+                                for qname, qt, _qc in qcodes
+                            ),
+                            answers=(),
+                        )
+            else:
+                parsed = parse_dns_response(
+                    raw_resp,
+                    expected_txid=txid,
+                    expected_question=expected_question,
+                    expected_qclass=QCLASS_IN,
+                    expected_opcode=0,
+                )
         rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     except (socket.timeout, TimeoutError) as exc:
         return DnsQueryResult(
             server_ip=target_ip,
-            port=int(port),
+            port=port_num,
             qname=norm_qname,
             qtype=qtype_name,
             ok=False,
@@ -473,7 +744,7 @@ def query_resolver(
     except DnsWireError as exc:
         return DnsQueryResult(
             server_ip=target_ip,
-            port=int(port),
+            port=port_num,
             qname=norm_qname,
             qtype=qtype_name,
             ok=False,
@@ -490,7 +761,7 @@ def query_resolver(
     except (OSError, EOFError) as exc:
         return DnsQueryResult(
             server_ip=target_ip,
-            port=int(port),
+            port=port_num,
             qname=norm_qname,
             qtype=qtype_name,
             ok=False,
@@ -505,20 +776,11 @@ def query_resolver(
             observed_at=ts,
         )
 
-    # Extract canonical answer values matching requested qtype (or all answers if ANY)
-    matching = [
-        rr.value
-        for rr in parsed.answers
-        if qtype_name == "ANY" or rr.rtype == qtype_name
-    ]
-    if not matching and qtype_name != "CNAME":
-        # Preserve CNAME target if resolver returned only a CNAME without glue
-        matching = [rr.value for rr in parsed.answers if rr.rtype == "CNAME"]
-    canonical_answers = tuple(sorted(set(matching)))
+    canonical_answers, reachable_records = _extract_reachable_answers(parsed, norm_qname, qtype_name)
 
     return DnsQueryResult(
         server_ip=target_ip,
-        port=int(port),
+        port=port_num,
         qname=norm_qname,
         qtype=qtype_name,
         ok=True,
@@ -526,7 +788,7 @@ def query_resolver(
         rcode=parsed.rcode,
         rcode_name=parsed.rcode_name,
         answers=canonical_answers,
-        records=parsed.answers,
+        records=reachable_records,
         rtt_ms=rtt_ms,
         transport=transport,
         truncated=parsed.truncated,
@@ -642,6 +904,7 @@ class _NormResolver:
     status: str
     rtt_ms: float | None
     accessible: bool | None
+    port: int = 53
 
 
 @dataclass(frozen=True)
@@ -692,10 +955,12 @@ class DnsDiffReport:
 
 
 def match_single_label_wildcard(fqdn: str, wildcard_owners: Iterable[str]) -> str | None:
-    """RFC 4592 single-label wildcard match.
+    """Project single-label wildcard policy (not full RFC 4592 synthesis).
 
     ``*.lan`` matches ``git.lan`` (exactly one leftmost label), and NEVER
-    matches ``a.b.lan`` or the apex ``lan``.
+    matches ``a.b.lan`` or the apex ``lan``.  Full RFC 4592 closest-encloser
+    synthesis can span multiple missing labels; this project deliberately uses
+    the stricter single-label rule.
     """
     norm = normalize_fqdn(fqdn)
     if not norm or "." not in norm or norm.startswith("*."):
@@ -734,11 +999,20 @@ def _normalize_records(records: Iterable[dict[str, Any] | DnsRecordObservation])
 
         if not owner or not rtype or not source_id:
             continue
+        if origin in ("learned", "mdns"):
+            # Inventory/learned names and mDNS ads are identity evidence, not
+            # authoritative forward-DNS answers.
+            continue
         if rtype in ("A", "AAAA"):
-            nip = normalize_ip(raw_val)
-            if nip is None:
-                continue
-            val = nip.ip
+            raw_text = sanitize_plain_text(raw_val)
+            if raw_text.upper() == rtype:
+                # AdGuard literal "A"/"AAAA" upstream-resolution exception marker.
+                val = rtype
+            else:
+                nip = normalize_ip(raw_val)
+                if nip is None:
+                    continue
+                val = nip.ip
         elif rtype == "CNAME":
             fq = normalize_fqdn(raw_val)
             if not fq:
@@ -765,77 +1039,265 @@ def _normalize_records(records: Iterable[dict[str, Any] | DnsRecordObservation])
 
 
 def _normalize_source_statuses(
-    source_statuses: Mapping[str, str] | Iterable[dict[str, Any] | ObservationBatch] | None,
+    source_statuses: Mapping[str, Any] | Iterable[dict[str, Any] | ObservationBatch] | None,
 ) -> dict[str, str]:
     out: dict[str, str] = {}
+
+    def _effective_status(raw_status: Any, metadata: Any = None, coverage: Any = None) -> str:
+        st = sanitize_plain_text(raw_status).lower()
+        if st == "partial":
+            cov = coverage
+            if cov is None and isinstance(metadata, dict):
+                cov = metadata.get("dnsRecordCoverage")
+            if isinstance(cov, dict) and cov.get("complete") is True:
+                # Partial only because of non-DNS endpoints (e.g. stats); DNS
+                # record coverage is complete and validated, so comparison is safe.
+                return "ok"
+            # Partial with unknown/incomplete DNS coverage stays unhealthy and pauses.
+            return "partial"
+        return st
+
     if source_statuses is None:
         return out
     if isinstance(source_statuses, Mapping):
         for k, v in source_statuses.items():
             sid = sanitize_plain_text(k)
-            if sid:
-                out[sid] = sanitize_plain_text(v).lower()
+            if not sid:
+                continue
+            if isinstance(v, dict):
+                st = _effective_status(
+                    v.get("status"),
+                    v.get("metadata"),
+                    v.get("dnsRecordCoverage") or v.get("coverage"),
+                )
+            else:
+                st = _effective_status(v)
+            if st:
+                out[sid] = st
         return out
     for item in source_statuses:
         if isinstance(item, ObservationBatch):
-            out[item.source_id] = item.status.lower()
+            sid = sanitize_plain_text(item.source_id)
+            if sid:
+                out[sid] = _effective_status(item.status, item.metadata)
         elif isinstance(item, dict):
             sid = sanitize_plain_text(item.get("sourceId") or item.get("source_id"))
-            st = sanitize_plain_text(item.get("status")).lower()
-            if sid and st:
-                out[sid] = st
+            if sid:
+                st = _effective_status(
+                    item.get("status"),
+                    item.get("metadata"),
+                    item.get("dnsRecordCoverage") or item.get("coverage"),
+                )
+                if st:
+                    out[sid] = st
     return out
 
 
 def _normalize_resolvers(
     resolvers: Iterable[dict[str, Any] | ResolverStatusObservation],
     statuses: dict[str, str],
+    *,
+    record_counts: Mapping[str, int] | None = None,
 ) -> list[_NormResolver]:
-    out: list[_NormResolver] = []
-    seen_ids: set[str] = set()
+    counts = record_counts or {}
+    grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
+
     for item in resolvers:
         if isinstance(item, ResolverStatusObservation):
-            rid = item.resolver_id or f"resolver:{item.address}"
-            addr = item.address
-            name = sanitize_plain_text(item.name) or addr
-            sid = item.source_id
+            addr_raw = item.address
+            port_raw: Any = item.port
+            explicit_rid = item.resolver_id
+            name = sanitize_plain_text(item.name) or sanitize_plain_text(addr_raw)
+            sid = sanitize_plain_text(item.source_id)
             r_status = sanitize_plain_text(item.status).lower() or "ok"
             rtt = item.rtt_ms
             accessible = item.accessible
         elif isinstance(item, dict):
-            addr = sanitize_plain_text(item.get("address"))
-            rid = sanitize_plain_text(item.get("id") or item.get("resolver_id")) or f"resolver:{addr}"
-            name = sanitize_plain_text(item.get("name")) or addr or rid
-            sid = sanitize_plain_text(item.get("sourceId") or item.get("source_id")) or rid
+            addr_raw = sanitize_plain_text(item.get("address"))
+            port_raw = item.get("port") if item.get("port") is not None else 53
+            explicit_rid = sanitize_plain_text(item.get("id") or item.get("resolver_id"))
+            name = sanitize_plain_text(item.get("name")) or sanitize_plain_text(addr_raw)
+            sid = sanitize_plain_text(item.get("sourceId") or item.get("source_id"))
             r_status = sanitize_plain_text(item.get("status")).lower() or "ok"
             rtt_raw = item.get("rttMs") if "rttMs" in item else item.get("rtt_ms")
-            rtt = float(rtt_raw) if isinstance(rtt_raw, (int, float)) else None
+            rtt = float(rtt_raw) if isinstance(rtt_raw, (int, float)) and not isinstance(rtt_raw, bool) else None
             accessible = item.get("accessible")
         else:
             continue
 
-        if rid in seen_ids:
+        nip = normalize_ip(addr_raw)
+        canon_addr = nip.ip if nip else sanitize_plain_text(addr_raw)
+        if not canon_addr:
             continue
-        seen_ids.add(rid)
-        # Effective status combines resolver status + provider coverage status
+        try:
+            port = int(port_raw)
+        except (TypeError, ValueError):
+            port = 53
+        if not (1 <= port <= 65535):
+            port = 53
+        rid = explicit_rid or resolver_id_for_address_port(canon_addr, port)
+        if not sid:
+            sid = rid
+
         src_status = statuses.get(sid)
         eff_status = r_status
         if src_status and src_status not in HEALTHY_SOURCE_STATUSES:
             eff_status = src_status
-        elif accessible is False and eff_status in HEALTHY_SOURCE_STATUSES:
+        elif src_status == "ok" and eff_status == "partial":
+            # Source DNS-record coverage was validated as complete; a resolver
+            # partial marker from a non-DNS endpoint failure does not pause DNS diffs.
+            eff_status = "ok"
+        if accessible is False and eff_status in HEALTHY_SOURCE_STATUSES:
             eff_status = "unreachable"
+
+        grouped.setdefault((canon_addr, port), []).append(
+            {
+                "rid": rid,
+                "name": name or canon_addr,
+                "address": canon_addr,
+                "source_id": sid,
+                "status": eff_status,
+                "rtt_ms": rtt,
+                "accessible": accessible,
+                "port": port,
+            }
+        )
+
+    def _endpoint_sort_key(key: tuple[str, int]) -> tuple[Any, ...]:
+        addr, port = key
+        try:
+            ip_obj = ipaddress.ip_address(addr)
+            return (ip_obj.version, int(ip_obj), port, addr)
+        except ValueError:
+            return (99, 0, port, addr.lower())
+
+    def _candidate_rank(cand: dict[str, Any]) -> tuple[Any, ...]:
+        sid = str(cand["source_id"])
+        has_records = 1 if counts.get(sid, 0) > 0 else 0
+        discovery_or_probe = 0 if (sid.startswith("local:") or sid.startswith("dns:")) else 1
+        return (
+            -has_records,
+            -discovery_or_probe,
+            sid,
+            str(cand["rid"]),
+            str(cand["name"]),
+            str(cand["status"]),
+            cand["port"],
+        )
+
+    status_priority = {
+        "unreachable": 0,
+        "auth_failed": 1,
+        "rate_limited": 2,
+        "stale": 3,
+        "disabled": 4,
+        "partial": 5,
+        "ok": 6,
+    }
+
+    out: list[_NormResolver] = []
+    used_ids: set[str] = set()
+    for key in sorted(grouped, key=_endpoint_sort_key):
+        candidates = grouped[key]
+        # Deterministic authoritative source selection independent of input order.
+        authoritative = sorted(candidates, key=_candidate_rank)[0]
+        # Any unhealthy observation for the endpoint makes the endpoint unhealthy.
+        worst_status = sorted(
+            (c["status"] for c in candidates),
+            key=lambda st: (status_priority.get(str(st), 7), str(st)),
+        )[0]
+        final_status = worst_status if worst_status not in HEALTHY_SOURCE_STATUSES else authoritative["status"]
+        if final_status not in HEALTHY_SOURCE_STATUSES and authoritative["status"] in HEALTHY_SOURCE_STATUSES:
+            final_status = worst_status
+        rid = str(authoritative["rid"])
+        base_rid = rid
+        suffix = 2
+        # Resolver IDs must be unique even when callers supplied duplicate legacy IDs.
+        while rid in used_ids:
+            if suffix == 2 and authoritative["port"] != 53:
+                rid = f"{base_rid}:{authoritative['port']}"
+            else:
+                rid = f"{base_rid}#{suffix}"
+            suffix += 1
+        used_ids.add(rid)
+
+        names = sorted(
+            (
+                str(c["name"])
+                for c in candidates
+                if c["name"] and str(c["name"]) != str(c["address"])
+            ),
+            key=lambda n: (0 if not str(n).startswith("192.") and ":" not in str(n) else 1, str(n)),
+        )
+        chosen_name = names[0] if names else str(authoritative["name"])
+        rtt_candidates = [float(c["rtt_ms"]) for c in candidates if isinstance(c["rtt_ms"], float)]
+        rtt = min(rtt_candidates) if rtt_candidates else authoritative["rtt_ms"]
+        access_values = [c["accessible"] for c in candidates if c["accessible"] is not None]
+        accessible = False if any(a is False for a in access_values) else (True if any(a is True for a in access_values) else None)
         out.append(
             _NormResolver(
                 resolver_id=rid,
-                name=name,
-                address=addr,
-                source_id=sid,
-                status=eff_status,
+                name=chosen_name or str(authoritative["address"]),
+                address=str(authoritative["address"]),
+                source_id=str(authoritative["source_id"]),
+                status=str(final_status),
                 rtt_ms=rtt,
                 accessible=accessible,
+                port=int(authoritative["port"]),
             )
         )
     return out
+
+
+def resolver_id_for_address_port(address: str, port: int = 53) -> str:
+    nip = normalize_ip(address)
+    canonical = nip.ip if nip else (sanitize_plain_text(address) or str(address))
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError):
+        port_num = 53
+    if port_num == 53:
+        return f"resolver:{canonical}"
+    if ":" in canonical and not canonical.startswith("["):
+        canonical = f"[{canonical}]"
+    return f"resolver:{canonical}:{port_num}"
+
+
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    raw = sanitize_plain_text(value)
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _neighbor_is_resolved_owner(neigh: dict[str, Any] | NeighborObservation) -> bool:
+    if isinstance(neigh, NeighborObservation):
+        raw_states: Iterable[Any] = neigh.states
+        mac_raw = neigh.mac
+    elif isinstance(neigh, dict):
+        raw_states = neigh.get("states") or (neigh.get("state") if isinstance(neigh.get("state"), (list, tuple, str)) else ())
+        mac_raw = neigh.get("mac")
+    else:
+        return False
+    if isinstance(raw_states, str):
+        states = {raw_states.strip().upper()}
+    else:
+        states = {str(st).strip().upper() for st in raw_states if str(st).strip()}
+    if any(st in ("FAILED", "INCOMPLETE") for st in states):
+        return False
+    # A resolved MAC is required; failed/incomplete entries often have none.
+    return normalize_mac(mac_raw) is not None
 
 
 def _collect_known_owned_ips_and_subnets(
@@ -847,11 +1309,20 @@ def _collect_known_owned_ips_and_subnets(
     clients: Iterable[dict[str, Any] | ClientObservation] | None = None,
     addresses: Iterable[dict[str, Any]] | None = None,
     managed_subnets: Iterable[str] | None = None,
+    reference_time: str | None = None,
 ) -> tuple[set[str], list[ipaddress.IPv4Network | ipaddress.IPv6Network]]:
-    """Build set of ALL owned IPs (including known-but-offline hosts!) and managed subnets."""
+    """Build owned IPs (including known-but-offline hosts) and managed subnets.
+
+    Resolver addresses alone never establish a managed subnet.  Unresolved
+    neighbor entries and expired dynamic leases do not establish ownership.
+    """
     owned_ips: set[str] = set()
+    inferred_candidates: set[str] = set()
     explicit_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     seen_nets: set[str] = set()
+    ref_dt = _parse_iso_timestamp(reference_time) if reference_time else None
+    if ref_dt is None:
+        ref_dt = datetime.now(timezone.utc)
 
     def _add_net(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> None:
         s = str(net)
@@ -865,11 +1336,18 @@ def _collect_known_owned_ips_and_subnets(
         except ValueError:
             continue
 
-    def _register_ip(raw_ip: Any, prefix_len: int | None = None) -> None:
+    def _register_ip(
+        raw_ip: Any,
+        prefix_len: int | None = None,
+        *,
+        infer_subnet: bool = True,
+    ) -> None:
         nip = normalize_ip(raw_ip)
         if nip is None or not nip.is_lan_eligible:
             return
         owned_ips.add(nip.ip)
+        if infer_subnet:
+            inferred_candidates.add(nip.ip)
         if prefix_len is not None and nip.scope == "lan":
             try:
                 _add_net(ipaddress.ip_interface(f"{nip.ip}/{int(prefix_len)}").network)
@@ -877,7 +1355,8 @@ def _collect_known_owned_ips_and_subnets(
                 pass
 
     for res in resolvers:
-        _register_ip(res.address)
+        # Resolver addresses may be owned IPs, but never establish a LAN prefix.
+        _register_ip(res.address, infer_subnet=False)
 
     for host in hosts or ():
         if not isinstance(host, dict):
@@ -901,15 +1380,29 @@ def _collect_known_owned_ips_and_subnets(
 
     for lease in leases or ():
         if isinstance(lease, DhcpLeaseObservation):
-            _register_ip(lease.ip)
+            ip_raw = lease.ip
+            is_static = lease.is_static
+            expires_raw = lease.expires_at
         elif isinstance(lease, dict):
-            _register_ip(lease.get("ip"))
+            ip_raw = lease.get("ip")
+            is_static = bool(lease.get("isStatic", lease.get("is_static", False)))
+            expires_raw = lease.get("expiresAt") or lease.get("expires_at")
+        else:
+            continue
+        if not is_static and expires_raw:
+            exp_dt = _parse_iso_timestamp(expires_raw)
+            if exp_dt is not None and exp_dt <= ref_dt:
+                continue
+        _register_ip(ip_raw)
 
     for neigh in neighbors or ():
+        if not _neighbor_is_resolved_owner(neigh):
+            continue
         if isinstance(neigh, NeighborObservation):
-            _register_ip(neigh.ip)
-        elif isinstance(neigh, dict):
-            _register_ip(neigh.get("ip") or neigh.get("dst"))
+            ip_raw = neigh.ip
+        else:
+            ip_raw = neigh.get("ip") or neigh.get("dst")
+        _register_ip(ip_raw, infer_subnet=False)
 
     for cli in clients or ():
         if isinstance(cli, ClientObservation):
@@ -917,10 +1410,8 @@ def _collect_known_owned_ips_and_subnets(
         elif isinstance(cli, dict):
             _register_ip(cli.get("ip"))
 
-    # If no explicit prefixlen/managed_subnets were provided, infer conservative
-    # /24 (RFC1918 IPv4) or /64 (ULA IPv6) managed subnets from observed LAN IPs.
-    if not explicit_nets:
-        for ip_str in sorted(owned_ips):
+    if not explicit_nets and inferred_candidates:
+        for ip_str in sorted(inferred_candidates):
             nip = normalize_ip(ip_str)
             if nip is None or nip.scope != "lan":
                 continue
@@ -944,6 +1435,10 @@ def _ip_in_subnets(ip_str: str, subnets: list[ipaddress.IPv4Network | ipaddress.
     return False
 
 
+def _is_upstream_exception(rec: _NormRecord) -> bool:
+    return rec.rtype in ("A", "AAAA") and str(rec.value).strip().upper() == rec.rtype
+
+
 def resolve_effective_owner(
     owner: str,
     source_id: str,
@@ -956,10 +1451,13 @@ def resolve_effective_owner(
 
     Rules:
       - Excludes ``enabled=False`` records from effective answers.
-      - Checks exact match first; only falls back to RFC 4592 single-label
-        wildcard when no active exact record exists at that owner.
+      - Checks exact match first; only falls back to the project single-label
+        wildcard policy (not full RFC 4592 synthesis) when no active exact
+        record exists at that owner.
       - Follows CNAME chains up to ``MAX_CNAME_DEPTH`` (8), detecting loops,
         multiple CNAMEs at one owner, and CNAME+A/AAAA coexistence.
+      - Upstream-resolution exception markers block wildcard fallback without
+        contributing a local address answer.
     """
     norm_owner = normalize_fqdn(owner) or owner
     active_by_owner: dict[str, list[_NormRecord]] = {}
@@ -967,6 +1465,8 @@ def resolve_effective_owner(
     wildcard_owners: set[str] = set()
 
     for rec in source_records:
+        if rec.origin in ("learned", "mdns"):
+            continue
         if not rec.enabled:
             disabled_owners.add(rec.owner)
             continue
@@ -1001,25 +1501,26 @@ def resolve_effective_owner(
                         if cur == z or cur.endswith(f".{z}"):
                             is_local_target = True
                             break
-                if external_resolver is not None and not is_local_target:
+                if is_local_target:
+                    # Local zone absence is authoritative on this source.
+                    dangling_cname_target = cur
+                elif external_resolver is not None:
                     try:
                         ext = [ip for ip in external_resolver(cur) if normalize_ip(ip)]
                     except Exception:
                         ext = []
                     if ext:
                         answers.update(normalize_ip(ip).ip for ip in ext if normalize_ip(ip))  # type: ignore[union-attr]
-                    else:
-                        dangling_cname_target = cur
-                else:
-                    dangling_cname_target = cur
+                    # Empty/failed external resolution is an unknown state, not proof of dangling.
             break
 
         if step == 0 and via_wildcard is None:
             direct_types = tuple(sorted({r.rtype for r in recs}))
 
         cnames = [r for r in recs if r.rtype == "CNAME"]
-        addr_recs = [r for r in recs if r.rtype in ("A", "AAAA")]
-        other_non_cname = [r for r in recs if r.rtype != "CNAME"]
+        exception_recs = [r for r in recs if _is_upstream_exception(r)]
+        addr_recs = [r for r in recs if r.rtype in ("A", "AAAA") and not _is_upstream_exception(r)]
+        other_non_cname = [r for r in recs if r.rtype != "CNAME" and not _is_upstream_exception(r)]
 
         if cnames:
             distinct_targets = sorted({r.value for r in cnames})
@@ -1044,6 +1545,9 @@ def resolve_effective_owner(
             cur = target
             continue
 
+        if not addr_recs and not exception_recs:
+            answers.update(r.value for r in addr_recs)
+            break
         answers.update(r.value for r in addr_recs)
         break
 
@@ -1097,14 +1601,14 @@ def compute_dns_diffs(
     ts = observed_at or utc_now_iso()
     norm_records = _normalize_records(records)
     statuses = _normalize_source_statuses(source_statuses)
-    norm_resolvers = _normalize_resolvers(resolvers, statuses)
+    record_counts: dict[str, int] = {}
+    for rec in norm_records:
+        record_counts[rec.source_id] = record_counts.get(rec.source_id, 0) + 1
+    norm_resolvers = _normalize_resolvers(resolvers, statuses, record_counts=record_counts)
 
     # Synthesize resolver descriptors from record sourceIds if caller passed no explicit resolvers.
     if not norm_resolvers:
-        seen_sids: list[str] = []
-        for rec in norm_records:
-            if rec.source_id not in seen_sids:
-                seen_sids.append(rec.source_id)
+        seen_sids: list[str] = sorted({rec.source_id for rec in norm_records})
         for sid in seen_sids:
             short_name = sid.split(":", 1)[-1]
             st = statuses.get(sid, "ok")
@@ -1185,17 +1689,67 @@ def compute_dns_diffs(
             )
         effective[owner] = per_res
 
-    # Ownership & managed-subnet inventory for dangling A/AAAA detection
+    # Ownership & managed-subnet inventory for dangling A/AAAA detection.
+    # Missing network coverage is NOT treated as healthy inventory.
+    hosts_list = list(hosts or ())
+    leases_list = list(leases or ())
+    clients_list = list(clients or ())
+    addresses_list = list(addresses or ())
     net_status = statuses.get("local:network")
-    network_inventory_healthy = net_status is None or net_status in HEALTHY_SOURCE_STATUSES
+    # Missing network coverage is never treated as healthy inventory, and
+    # empty/dummy lists or expired-only leases do not establish an inventory.
+    network_inventory_healthy = net_status in HEALTHY_SOURCE_STATUSES
+    reference_dt = _parse_iso_timestamp(ts) or datetime.now(timezone.utc)
+    inventory_ips: set[str] = set()
+
+    def _has_inv_ip(raw: Any) -> None:
+        nip = normalize_ip(raw)
+        if nip is not None and nip.is_lan_eligible:
+            inventory_ips.add(nip.ip)
+
+    for host in hosts_list:
+        if not isinstance(host, dict):
+            continue
+        _has_inv_ip(host.get("primaryIp"))
+        for aid in host.get("addressIds") or ():
+            s_aid = str(aid or "")
+            _has_inv_ip(s_aid[5:] if s_aid.startswith("addr:") else s_aid)
+        for a in host.get("addresses") or ():
+            _has_inv_ip(a.get("ip") if isinstance(a, dict) else a)
+    for addr in addresses_list:
+        if isinstance(addr, dict):
+            _has_inv_ip(addr.get("ip"))
+    for cli in clients_list:
+        if isinstance(cli, ClientObservation):
+            _has_inv_ip(cli.ip)
+        elif isinstance(cli, dict):
+            _has_inv_ip(cli.get("ip"))
+    for lease in leases_list:
+        if isinstance(lease, DhcpLeaseObservation):
+            is_static_l = lease.is_static
+            expires_l: Any = lease.expires_at
+            ip_l: Any = lease.ip
+        elif isinstance(lease, dict):
+            is_static_l = bool(lease.get("isStatic", lease.get("is_static", False)))
+            expires_l = lease.get("expiresAt") or lease.get("expires_at")
+            ip_l = lease.get("ip")
+        else:
+            continue
+        if not is_static_l and expires_l:
+            exp_dt = _parse_iso_timestamp(expires_l)
+            if exp_dt is not None and exp_dt <= reference_dt:
+                continue
+        _has_inv_ip(ip_l)
+    has_network_inventory = bool(inventory_ips)
     owned_ips, subnets = _collect_known_owned_ips_and_subnets(
-        hosts,
+        hosts_list,
         norm_resolvers,
-        leases=leases,
+        leases=leases_list,
         neighbors=neighbors,
-        clients=clients,
-        addresses=addresses,
+        clients=clients_list,
+        addresses=addresses_list,
         managed_subnets=managed_subnets,
+        reference_time=ts,
     )
 
     diffs: list[dict[str, Any]] = []
@@ -1212,6 +1766,7 @@ def compute_dns_diffs(
             out_map[res.resolver_id] = {
                 "name": res.name,
                 "sourceId": res.source_id,
+                "port": res.port,
                 "answers": list(eff.answers) if eff is not None else [],
                 "viaWildcard": eff.via_wildcard if eff is not None else None,
                 "cnameChain": list(eff.cname_chain) if eff is not None else [],
@@ -1269,6 +1824,9 @@ def compute_dns_diffs(
     for owner in evaluated_list:
         per = effective[owner]
         if not per:
+            continue
+        if comparison_paused:
+            # Pause all comparison/dangling assertions while any source is unhealthy.
             continue
         res_list = [r for r in healthy_resolvers if r.resolver_id in per]
 
@@ -1334,7 +1892,7 @@ def compute_dns_diffs(
 
         # 3. Dangling A/AAAA check (only inside managed local subnets, never for known-offline hosts)
         dangling_by_resolver: list[tuple[_NormResolver, list[str]]] = []
-        if network_inventory_healthy and subnets:
+        if network_inventory_healthy and has_network_inventory and subnets:
             for r in res_list:
                 eff = per[r.resolver_id]
                 if eff.via_wildcard is not None:
@@ -1497,8 +2055,11 @@ def compute_dns_diffs(
             left = norm_resolvers[i]
             right = norm_resolvers[j]
             pair_unhealthy = [r for r in (left, right) if r.status not in HEALTHY_SOURCE_STATUSES]
-            pair_paused = bool(pair_unhealthy)
-            pair_reason = ", ".join(f"{r.name} {r.status}" for r in pair_unhealthy) if pair_paused else None
+            pair_paused = bool(pair_unhealthy) or comparison_paused
+            if pair_unhealthy:
+                pair_reason = ", ".join(f"{r.name} {r.status}" for r in pair_unhealthy)
+            else:
+                pair_reason = pause_reason if pair_paused else None
 
             p_agree = 0
             p_differ = 0

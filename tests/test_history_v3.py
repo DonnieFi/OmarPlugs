@@ -1,0 +1,318 @@
+"""Unit tests for collectors.history_v3 (separated 24h time-series store)."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+import plugin_paths
+from collectors.history_v3 import (
+    DEFAULT_RETENTION_HOURS,
+    HISTORY_SCHEMA_VERSION,
+    byte_rate_stats,
+    default_history_v3_path,
+    empty_history_v3,
+    export_snapshot_history,
+    ingest_snapshot_telemetry,
+    load_history_v3,
+    prune_history,
+    record_byte_rate,
+    record_dns_latency,
+    record_gap,
+    record_http_ttfb,
+    record_rtt,
+    save_history_v3,
+    series_stats,
+)
+from collectors.snapshot import build_snapshot_v3, validate_snapshot_v3
+
+BASE_DT = datetime(2026, 12, 21, 15, 0, 0, tzinfo=timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class TestHistoryV3(unittest.TestCase):
+    def test_atomic_persistence_corrupt_recovery_and_plugin_dir_refusal(self) -> None:
+        store = empty_history_v3()
+        self.assertEqual(store["schemaVersion"], HISTORY_SCHEMA_VERSION)
+        self.assertEqual(store["retentionHours"], DEFAULT_RETENTION_HOURS)
+
+        record_rtt(store, "host:deba", 0.85, ts=_iso(BASE_DT))
+        record_dns_latency(store, "resolver:192.168.1.7", 1.2, ts=_iso(BASE_DT))
+        record_http_ttfb(store, "route:git.lan", 14.6, code=200, ts=_iso(BASE_DT))
+        record_byte_rate(store, "host:deba", 12500.0, 4200.0, ts=_iso(BASE_DT))
+
+        # Must refuse writing inside the plugin directory
+        with self.assertRaises(ValueError):
+            save_history_v3(store, plugin_paths.plugin_config_dir() / "history-v3.json")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmpdir}):
+                default_p = default_history_v3_path()
+                self.assertEqual(default_p, Path(tmpdir) / "lanarchy" / "history-v3.json")
+
+            target = Path(tmpdir) / "history-v3.json"
+            written = save_history_v3(store, target)
+            self.assertEqual(written, target)
+
+            reloaded = load_history_v3(target)
+            self.assertEqual(reloaded["schemaVersion"], 3)
+            self.assertEqual(reloaded["rttSeries"]["host:deba"][0]["ms"], 0.85)
+            self.assertEqual(reloaded["dnsLatencySeries"]["resolver:192.168.1.7"][0]["ms"], 1.2)
+            self.assertEqual(reloaded["httpTtfbSeries"]["route:git.lan"][0]["code"], 200)
+            self.assertEqual(reloaded["byteRateSeries"]["host:deba"][0]["rxBytesPerSec"], 12500.0)
+
+            # Corrupt file recovers cleanly without crashing
+            target.write_text("{corrupt-json", encoding="utf-8")
+            recovered = load_history_v3(target)
+            self.assertEqual(recovered["rttSeries"], {})
+            self.assertTrue((Path(tmpdir) / "history-v3.json.corrupt").is_file())
+
+            # Legacy v1 history file is not conflated into v3 rings
+            target.write_text(json.dumps({"schemaVersion": 1, "series": {"x": []}}), encoding="utf-8")
+            fresh = load_history_v3(target)
+            self.assertEqual(fresh["schemaVersion"], 3)
+            self.assertEqual(fresh["rttSeries"], {})
+
+    def test_strict_separation_of_icmp_dns_http_ttfb_and_byte_rates(self) -> None:
+        store = empty_history_v3()
+        ts = _iso(BASE_DT)
+
+        record_rtt(store, "host:yanagiba", 0.42, ts=ts)
+        record_dns_latency(store, "resolver:192.168.1.7", 1.35, ts=ts)
+        record_http_ttfb(store, "route:git.lan", 28.4, code=200, ts=ts)
+        record_byte_rate(store, "host:yanagiba", 2140000.0, 980000.0, ts=ts)
+
+        # HTTP TTFB and DNS latency must NEVER be mixed into rttSeries
+        self.assertIn("host:yanagiba", store["rttSeries"])
+        self.assertNotIn("route:git.lan", store["rttSeries"])
+        self.assertNotIn("resolver:192.168.1.7", store["rttSeries"])
+        self.assertNotIn("code", store["rttSeries"]["host:yanagiba"][0])
+        self.assertNotIn("rxBytesPerSec", store["rttSeries"]["host:yanagiba"][0])
+
+        # Attempting to record HTTP TTFB or DNS probe into rttSeries raises ValueError
+        for bad_kind in ("http", "https", "http_ttfb", "ttfb", "dns"):
+            with self.assertRaises(ValueError):
+                record_rtt(store, "host:yanagiba", 25.0, probe_kind=bad_kind, ts=ts)
+
+        # Negative values and booleans are rejected cleanly
+        with self.assertRaises(ValueError):
+            record_rtt(store, "host:yanagiba", -1.0, ts=ts)
+        with self.assertRaises(ValueError):
+            record_byte_rate(store, "host:yanagiba", -50.0, 0.0, ts=ts)
+        with self.assertRaises(ValueError):
+            record_http_ttfb(store, "route:git.lan", 10.0, code=True, ts=ts)
+
+        # HTTP TTFB carries {ts, ms, code} cleanly
+        http_sample = store["httpTtfbSeries"]["route:git.lan"][0]
+        self.assertEqual(http_sample, {"ts": ts, "ms": 28.4, "code": 200})
+
+        # Byte-rate series carries honest {ts, rxBytesPerSec, txBytesPerSec}
+        rate_sample = store["byteRateSeries"]["host:yanagiba"][0]
+        self.assertEqual(
+            rate_sample,
+            {"ts": ts, "rxBytesPerSec": 2140000.0, "txBytesPerSec": 980000.0},
+        )
+
+    def test_24h_pruning_across_all_four_series(self) -> None:
+        store = empty_history_v3(retention_hours=24)
+        old_ts = _iso(BASE_DT - timedelta(hours=25))
+        edge_ts = _iso(BASE_DT - timedelta(hours=23, minutes=59))
+        now_ts = _iso(BASE_DT)
+
+        record_rtt(store, "host:a", 1.0, ts=old_ts, auto_prune=False)
+        record_rtt(store, "host:a", 2.0, ts=edge_ts, auto_prune=False)
+        record_rtt(store, "host:expired_only", 3.0, ts=old_ts, auto_prune=False)
+
+        record_dns_latency(store, "resolver:suji", 1.1, ts=old_ts, auto_prune=False)
+        record_dns_latency(store, "resolver:suji", 1.4, ts=now_ts, auto_prune=False)
+
+        record_http_ttfb(store, "route:ha.lan", 30.0, code=200, ts=old_ts, auto_prune=False)
+        record_http_ttfb(store, "route:ha.lan", 18.0, code=200, ts=now_ts, auto_prune=False)
+
+        record_byte_rate(store, "host:a", 100.0, 50.0, ts=old_ts, auto_prune=False)
+        record_byte_rate(store, "host:a", 200.0, 80.0, ts=now_ts, auto_prune=False)
+
+        prune_history(store, now=now_ts)
+
+        self.assertEqual(len(store["rttSeries"]["host:a"]), 1)
+        self.assertEqual(store["rttSeries"]["host:a"][0]["ms"], 2.0)
+        self.assertNotIn("host:expired_only", store["rttSeries"])
+        self.assertEqual(len(store["dnsLatencySeries"]["resolver:suji"]), 1)
+        self.assertEqual(store["dnsLatencySeries"]["resolver:suji"][0]["ms"], 1.4)
+        self.assertEqual(len(store["httpTtfbSeries"]["route:ha.lan"]), 1)
+        self.assertEqual(store["httpTtfbSeries"]["route:ha.lan"][0]["ms"], 18.0)
+        self.assertEqual(len(store["byteRateSeries"]["host:a"]), 1)
+        self.assertEqual(store["byteRateSeries"]["host:a"][0]["rxBytesPerSec"], 200.0)
+
+    def test_null_gap_preservation_in_store_and_downsampled_export(self) -> None:
+        store = empty_history_v3()
+        # 120 samples: 40 valid, 40 None gaps in the middle, 40 valid
+        for i in range(120):
+            ts = _iso(BASE_DT - timedelta(minutes=120 - i))
+            val = None if 40 <= i < 80 else (1.0 + (i % 5) * 0.2)
+            record_rtt(store, "host:deba", val, ts=ts, auto_prune=False)
+
+        # Direct gap helper works for all 4 series
+        record_gap(store, "dnsLatencySeries", "resolver:aka", ts=_iso(BASE_DT), auto_prune=False)
+        record_gap(store, "httpTtfbSeries", "route:git.lan", ts=_iso(BASE_DT), auto_prune=False)
+        record_gap(store, "byteRateSeries", "host:deba", ts=_iso(BASE_DT), auto_prune=False)
+
+        self.assertIsNone(store["dnsLatencySeries"]["resolver:aka"][0]["ms"])
+        self.assertIsNone(store["httpTtfbSeries"]["route:git.lan"][0]["ms"])
+        self.assertIsNone(store["byteRateSeries"]["host:deba"][0]["rxBytesPerSec"])
+
+        exported = export_snapshot_history(store, ["host:deba"], max_points=12)
+        pts = exported["rttSeries"]["host:deba"]
+        self.assertEqual(len(pts), 12)
+        # Middle gap buckets must remain explicit None (never interpolated across!)
+        null_indices = [idx for idx, p in enumerate(pts) if p["ms"] is None and p["rttMs"] is None]
+        self.assertGreaterEqual(len(null_indices), 3)
+        self.assertTrue(all(3 <= idx <= 8 for idx in null_indices))
+
+    def test_series_stats_median_peak_min_current_and_min_valid_omission(self) -> None:
+        # < 2 valid samples MUST omit chart stats (return None)
+        self.assertIsNone(series_stats([]))
+        self.assertIsNone(series_stats([{"ts": _iso(BASE_DT), "ms": None}]))
+        self.assertIsNone(
+            series_stats(
+                [
+                    {"ts": _iso(BASE_DT - timedelta(minutes=2)), "ms": 0.4},
+                    {"ts": _iso(BASE_DT - timedelta(minutes=1)), "ms": None},
+                ]
+            )
+        )
+
+        # Odd number of valid samples with middle null gap and spike
+        samples_odd = [
+            {"ts": _iso(BASE_DT - timedelta(minutes=5)), "ms": 0.2},
+            {"ts": _iso(BASE_DT - timedelta(minutes=4)), "ms": 0.3},
+            {"ts": _iso(BASE_DT - timedelta(minutes=3)), "ms": None},
+            {"ts": _iso(BASE_DT - timedelta(minutes=2)), "ms": 11.8},
+            {"ts": _iso(BASE_DT - timedelta(minutes=1)), "ms": 0.4},
+            {"ts": _iso(BASE_DT), "ms": 0.2},
+        ]
+        st = series_stats(samples_odd)
+        self.assertIsNotNone(st)
+        self.assertEqual(st["current"], 0.2)
+        self.assertEqual(st["min"], 0.2)
+        self.assertEqual(st["median"], 0.3)
+        self.assertEqual(st["peak"], 11.8)
+        self.assertEqual(st["validCount"], 5)
+
+        # Even number of valid samples + trailing None gap -> current is None (honest!)
+        samples_even_gap_tail = [
+            {"ts": _iso(BASE_DT - timedelta(minutes=4)), "ms": 1.0},
+            {"ts": _iso(BASE_DT - timedelta(minutes=3)), "ms": 2.0},
+            {"ts": _iso(BASE_DT - timedelta(minutes=2)), "ms": 4.0},
+            {"ts": _iso(BASE_DT - timedelta(minutes=1)), "ms": 10.0},
+            {"ts": _iso(BASE_DT), "ms": None},
+        ]
+        st2 = series_stats(samples_even_gap_tail)
+        self.assertIsNotNone(st2)
+        self.assertIsNone(st2["current"])
+        self.assertEqual(st2["min"], 1.0)
+        self.assertEqual(st2["median"], 3.0)
+        self.assertEqual(st2["peak"], 10.0)
+        self.assertEqual(st2["validCount"], 4)
+
+        # Byte-rate stats separates RX and TX cleanly
+        rates = [
+            {"ts": _iso(BASE_DT - timedelta(minutes=2)), "rxBytesPerSec": 1000.0, "txBytesPerSec": 200.0},
+            {"ts": _iso(BASE_DT - timedelta(minutes=1)), "rxBytesPerSec": 5000.0, "txBytesPerSec": 400.0},
+            {"ts": _iso(BASE_DT), "rxBytesPerSec": 2000.0, "txBytesPerSec": 600.0},
+        ]
+        br_stats = byte_rate_stats(rates)
+        self.assertIsNotNone(br_stats)
+        self.assertEqual(br_stats["rx"]["median"], 2000.0)
+        self.assertEqual(br_stats["rx"]["peak"], 5000.0)
+        self.assertEqual(br_stats["tx"]["current"], 600.0)
+
+    def test_export_snapshot_history_matches_v3_contract_and_preserves_full_stats(self) -> None:
+        store = empty_history_v3(retention_hours=24)
+        # 100 points for host:deba with one clear 11.8ms peak
+        for i in range(100):
+            ts = _iso(BASE_DT - timedelta(minutes=100 - i))
+            ms = 11.8 if i == 37 else 0.3
+            record_rtt(store, "host:deba", ms, ts=ts, auto_prune=False)
+            record_byte_rate(store, "host:deba", 1000.0 + i * 10, 500.0 + i * 5, ts=ts, auto_prune=False)
+
+        # Only 1 sample for host:new -> stats MUST be omitted
+        record_rtt(store, "host:new", 0.9, ts=_iso(BASE_DT), auto_prune=False)
+        record_dns_latency(store, "resolver:192.168.1.7", 1.2, ts=_iso(BASE_DT - timedelta(minutes=1)), auto_prune=False)
+        record_dns_latency(store, "resolver:192.168.1.7", 1.6, ts=_iso(BASE_DT), auto_prune=False)
+        record_http_ttfb(store, "route:git.lan", 12.0, code=200, ts=_iso(BASE_DT - timedelta(minutes=1)), auto_prune=False)
+        record_http_ttfb(store, "route:git.lan", 45.0, code=502, ts=_iso(BASE_DT), auto_prune=False)
+
+        exported = export_snapshot_history(
+            store,
+            ["host:deba", "host:new", "resolver:192.168.1.7", "route:git.lan"],
+            max_points=48,
+            now=_iso(BASE_DT),
+        )
+
+        self.assertEqual(exported["windowHours"], 24)
+        self.assertEqual(len(exported["rttSeries"]["host:deba"]), 48)
+        self.assertEqual(len(exported["byteRateSeries"]["host:deba"]), 48)
+        self.assertIn("rttMs", exported["rttSeries"]["host:deba"][0])
+        self.assertIn("ms", exported["rttSeries"]["host:deba"][0])
+        self.assertEqual(exported["rttSeries"]["host:deba"][0]["kind"], "icmp")
+        self.assertNotIn("rxBytesPerSec", exported["rttSeries"]["host:deba"][0])
+        self.assertNotIn("rttMs", exported["byteRateSeries"]["host:deba"][0])
+
+        # Peak spike preserved both in downsampled series and full stats
+        self.assertEqual(max(p["ms"] for p in exported["rttSeries"]["host:deba"] if p["ms"] is not None), 11.8)
+        self.assertEqual(exported["stats"]["rtt"]["host:deba"]["peak"], 11.8)
+        self.assertEqual(exported["stats"]["rtt"]["host:deba"]["validCount"], 100)
+        # host:new has only 1 sample -> omitted from stats!
+        self.assertNotIn("host:new", exported["stats"]["rtt"])
+        # DNS and HTTP TTFB stats populated separately
+        self.assertEqual(exported["stats"]["dnsLatency"]["resolver:192.168.1.7"]["median"], 1.4)
+        self.assertEqual(exported["stats"]["httpTtfb"]["route:git.lan"]["peak"], 45.0)
+
+        # Must validate 100% cleanly inside Snapshot v3
+        snap = build_snapshot_v3([], collected_at=_iso(BASE_DT), history=exported)
+        self.assertEqual(validate_snapshot_v3(snap), [])
+
+    def test_ingest_snapshot_telemetry_routes_all_four_series_without_conflation(self) -> None:
+        store = empty_history_v3()
+        ts = _iso(BASE_DT)
+        snap = {
+            "meta": {"collectedAt": ts},
+            "resolvers": [
+                {"id": "resolver:192.168.1.7", "status": "ok", "rttMs": 1.4},
+                {"id": "resolver:192.168.1.11", "status": "unreachable", "rttMs": 99.0},
+            ],
+            "interfaces": [
+                {"id": "if:1", "hostId": "host:deba", "isVirtual": False, "rxBytesPerSec": 1000.0, "txBytesPerSec": 500.0},
+                {"id": "if:2", "hostId": "host:deba", "isVirtual": False, "rxBytesPerSec": 250.0, "txBytesPerSec": 100.0},
+                {"id": "if:docker0", "hostId": "host:deba", "isVirtual": True, "rxBytesPerSec": 99999.0, "txBytesPerSec": 99999.0},
+            ],
+        }
+        ingest_snapshot_telemetry(
+            store,
+            snap,
+            host_rtts_ms={"host:deba": 0.45},
+            http_probes={"route:git.lan": {"ms": 19.5, "code": 200}},
+        )
+
+        self.assertEqual(store["rttSeries"]["host:deba"], [{"ts": ts, "ms": 0.45}])
+        self.assertEqual(store["dnsLatencySeries"]["resolver:192.168.1.7"], [{"ts": ts, "ms": 1.4}])
+        # Unreachable resolver records an explicit None gap instead of bogus latency
+        self.assertEqual(store["dnsLatencySeries"]["resolver:192.168.1.11"], [{"ts": ts, "ms": None}])
+        self.assertEqual(store["httpTtfbSeries"]["route:git.lan"], [{"ts": ts, "ms": 19.5, "code": 200}])
+        # Virtual interface traffic excluded; physical interfaces summed cleanly
+        self.assertEqual(
+            store["byteRateSeries"]["host:deba"],
+            [{"ts": ts, "rxBytesPerSec": 1250.0, "txBytesPerSec": 600.0}],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

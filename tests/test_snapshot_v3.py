@@ -180,6 +180,14 @@ class TestSnapshotV3(unittest.TestCase):
         self.assertTrue(any(d["kind"] == "dangling_a" for d in snap["dnsDiffs"]))
         self.assertTrue(any(r["hostId"] is None for r in snap["records"]))
 
+        self.assertEqual(snap["externalEndpoints"], [])
+        for diff in snap["dnsDiffs"]:
+            answers = {r["name"]: r for r in diff["resolvers"].values()}
+            self.assertEqual(answers["aka"]["rcode"], "NOERROR")
+            self.assertTrue(answers["aka"]["wildcardMatch"])
+            self.assertEqual(answers["aka"]["answers"], ["192.168.1.10"])
+            self.assertFalse(answers["suji"]["wildcardMatch"])
+
         # 3 Caddy routes pointing to correct backend hosts
         by_id = {h["id"]: h["displayName"] for h in snap["hosts"]}
         route_targets = {
@@ -218,6 +226,8 @@ class TestSnapshotV3(unittest.TestCase):
                 dns_diffs=snap["dnsDiffs"],
                 routes=snap["routes"],
                 incidents=snap["incidents"],
+                coverage=snap["coverage"],
+                external_endpoints=snap["externalEndpoints"],
             ),
         )
 

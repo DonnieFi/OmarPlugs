@@ -12,8 +12,6 @@ from pathlib import Path
 
 from collectors.external import (
     CloudflareExternalProvider,
-    ExternalEndpoint,
-    ExternalObservationBatch,
     ExternalProvider,
     ModalExternalProvider,
     TailscaleOverlayProvider,
@@ -29,9 +27,11 @@ from collectors.external import (
 )
 from collectors.providers import (
     BaseProvider,
+    ExternalEndpointObservation,
     NeighborObservation,
     NetworkProvider,
     ObservationBatch,
+    ProviderRegistry,
     utc_now_iso,
 )
 from collectors.snapshot import build_snapshot_v3, validate_snapshot_v3
@@ -61,9 +61,9 @@ class _StubFlyIoProvider(ExternalProvider):
     def source_id(self) -> str:
         return "external:fly"
 
-    def collect(self) -> ExternalObservationBatch:
+    def collect(self) -> ObservationBatch:
         ts = utc_now_iso()
-        return ExternalObservationBatch(
+        return ObservationBatch(
             source_id=self.source_id,
             provider_kind=self.provider_kind,
             started_at=ts,
@@ -71,16 +71,16 @@ class _StubFlyIoProvider(ExternalProvider):
             status="ok",
             capabilities=("apps_discovery", "read_only"),
             observations=(
-                ExternalEndpoint(
-                    id="fly:app:lanarchy-relay",
-                    name="lanarchy-relay",
-                    provider="fly",
+                ExternalEndpointObservation(
+                    endpoint_id="fly:app:lanarchy-relay",
+                    source_id=self.source_id,
+                    platform="fly",
+                    observed_at=ts,
                     kind="app",
+                    hostname="lanarchy-relay.fly.dev",
                     url="https://lanarchy-relay.fly.dev",
                     status="started",
-                    region="sjc",
-                    updatedAt=ts,
-                    sourceId=self.source_id,
+                    provenance="observed",
                 ),
             ),
         )
@@ -91,36 +91,37 @@ class _CrashingExternalProvider(ExternalProvider):
     def source_id(self) -> str:
         return "external:broken"
 
-    def collect(self) -> ExternalObservationBatch:
+    def collect(self) -> ObservationBatch:
         raise RuntimeError("boom")
 
 
 class TestExternalContract(unittest.TestCase):
     def test_external_endpoint_and_batch_contract(self) -> None:
-        ep = ExternalEndpoint(
-            id="cf:worker:edge-api",
-            name="edge-api",
-            provider="cloudflare",
+        ep = ExternalEndpointObservation(
+            endpoint_id="cf:worker:edge-api",
+            source_id="external:cloudflare",
+            platform="cloudflare",
+            observed_at="2026-12-21T09:00:00Z",
             kind="worker",
+            hostname="edge-api.example.workers.dev",
             url="https://edge-api.example.workers.dev",
             status="active",
-            region="global",
-            updatedAt="2026-12-21T09:00:00Z",
-            sourceId="external:cloudflare",
-            metadata={"usageModel": "standard", "api_token": "MUST_BE_REDACTED", "secretKey": "NOPE"},
+            provenance="observed",
         )
         d = ep.to_dict()
+        self.assertEqual(d["observationKind"], "external_endpoint")
         self.assertEqual(d["id"], "cf:worker:edge-api")
+        self.assertEqual(d["platform"], "cloudflare")
         self.assertEqual(d["kind"], "worker")
+        self.assertEqual(d["hostname"], "edge-api.example.workers.dev")
         self.assertEqual(d["sourceId"], "external:cloudflare")
-        self.assertEqual(d["updatedAt"], "2026-12-21T09:00:00Z")
-        # Secret keys stripped from serialized metadata
-        self.assertNotIn("api_token", d["metadata"])
-        self.assertNotIn("secretKey", d["metadata"])
-        self.assertEqual(d["metadata"]["usageModel"], "standard")
+        self.assertEqual(d["observedAt"], "2026-12-21T09:00:00Z")
+        self.assertEqual(d["provenance"], "observed")
 
         with self.assertRaises(ValueError):
-            ExternalEndpoint(id="x", name="y", provider="z", kind="invalid_kind")
+            ExternalEndpointObservation(
+                endpoint_id="x", source_id="s", platform="p", observed_at="t", provenance="bogus"
+            )
 
         fly = _StubFlyIoProvider()
         self.assertIsInstance(fly, BaseProvider)
@@ -128,10 +129,11 @@ class TestExternalContract(unittest.TestCase):
         batch = fly.collect()
         self.assertIsInstance(batch, ObservationBatch)
         self.assertEqual(batch.to_coverage_dict()["providerKind"], "external")
-        self.assertEqual(len(batch.endpoints), 1)
+        self.assertEqual(len(batch.observations), 1)
 
         endpoints, batches = collect_external_endpoints([fly, _CrashingExternalProvider()])
         self.assertEqual(len(endpoints), 1)
+        self.assertIsInstance(endpoints[0], ExternalEndpointObservation)
         self.assertEqual(len(batches), 2)
         self.assertEqual(batches[0].status, "ok")
         self.assertEqual(batches[1].status, "unreachable")
@@ -225,22 +227,27 @@ class TestCloudflareExternalProvider(unittest.TestCase):
             prov = CloudflareExternalProvider(cf_binary=fake_cf, runner=fake_runner)
             b1 = prov.collect()
             self.assertEqual(b1.status, "ok")
-            names1 = [ep.name for ep in b1.endpoints]
-            self.assertEqual(names1, ["omotenashi", "edge-gw", "homelab-ingress"])
+            eps1 = [o for o in b1.observations if isinstance(o, ExternalEndpointObservation)]
+            ids1 = [ep.endpoint_id for ep in eps1]
+            self.assertEqual(ids1, ["cf:worker:w-omotenashi", "cf:worker:w-gateway", "cf:tunnel:tun-abc-123"])
             # Deleted tunnel excluded
-            self.assertNotIn("deleted-tunnel", names1)
-            omo = next(ep for ep in b1.endpoints if ep.name == "omotenashi")
+            self.assertNotIn("cf:tunnel:tun-old-999", ids1)
+            omo = next(ep for ep in eps1 if ep.endpoint_id == "cf:worker:w-omotenashi")
             self.assertEqual(omo.url, "https://omotenashi.redlab.workers.dev")
-            tun = next(ep for ep in b1.endpoints if ep.kind == "tunnel")
-            self.assertEqual(tun.region, "SJC,LAX")
+            self.assertEqual(omo.hostname, "omotenashi.redlab.workers.dev")
+            self.assertEqual(omo.platform, "cloudflare")
+            self.assertEqual(omo.kind, "worker")
+            self.assertEqual(omo.provenance, "observed")
+            tun = next(ep for ep in eps1 if ep.kind == "tunnel")
+            self.assertEqual(tun.endpoint_id, "cf:tunnel:tun-abc-123")
             self.assertEqual(tun.status, "healthy")
 
             # Poll 2: retired worker disappears automatically!
             b2 = prov.collect()
             self.assertEqual(b2.status, "ok")
-            names2 = [ep.name for ep in b2.endpoints]
-            self.assertNotIn("omotenashi", names2)
-            self.assertEqual(names2, ["edge-gw", "homelab-ingress"])
+            ids2 = [o.endpoint_id for o in b2.observations if isinstance(o, ExternalEndpointObservation)]
+            self.assertNotIn("cf:worker:w-omotenashi", ids2)
+            self.assertEqual(ids2, ["cf:worker:w-gateway", "cf:tunnel:tun-abc-123"])
 
         # Verify ASCII table parsing fallback as well
         table_text = (
@@ -249,12 +256,14 @@ class TestCloudflareExternalProvider(unittest.TestCase):
         )
         tbl_eps = parse_cf_workers_output(table_text, workers_subdomain="myacct")
         self.assertEqual(len(tbl_eps), 1)
-        self.assertEqual(tbl_eps[0].name, "table-wkr")
+        self.assertEqual(tbl_eps[0].endpoint_id, "cf:worker:w-tbl-1")
         self.assertEqual(tbl_eps[0].url, "https://table-wkr.myacct.workers.dev")
+        self.assertEqual(tbl_eps[0].hostname, "table-wkr.myacct.workers.dev")
 
         pages_eps = parse_cf_pages_output([{"name": "docs-site", "subdomain": "docs-site.pages.dev"}])
         self.assertEqual(pages_eps[0].kind, "app")
         self.assertEqual(pages_eps[0].url, "https://docs-site.pages.dev")
+        self.assertEqual(pages_eps[0].hostname, "docs-site.pages.dev")
 
     def test_cf_missing_cli_graceful_disabled_and_0600_api_fallback(self) -> None:
         old_tok = os.environ.pop("CLOUDFLARE_API_TOKEN", None)
@@ -308,8 +317,13 @@ class TestCloudflareExternalProvider(unittest.TestCase):
                 batch = prov_api.collect()
                 self.assertEqual(batch.status, "ok")
                 self.assertEqual(batch.metadata["mode"], "cf_api")
-                self.assertEqual([e.name for e in batch.endpoints], ["api-worker", "edge-tun"])
-                self.assertEqual(batch.endpoints[0].url, "https://api-worker.homelab.workers.dev")
+                eps = [o for o in batch.observations if isinstance(o, ExternalEndpointObservation)]
+                self.assertEqual(
+                    [e.endpoint_id for e in eps],
+                    ["cf:worker:api-worker", "cf:tunnel:t1"],
+                )
+                self.assertEqual(eps[0].url, "https://api-worker.homelab.workers.dev")
+                self.assertEqual(eps[0].account, "acc123")
                 self.assertTrue(any("/accounts/acc123/workers/scripts" in u for u in seen_urls))
                 self.assertTrue(any("/accounts/acc123/cfd_tunnel?is_deleted=false" in u for u in seen_urls))
         finally:
@@ -345,11 +359,13 @@ class TestModalExternalProvider(unittest.TestCase):
         eps, skipped = parse_modal_apps_output(modal_json)
         self.assertEqual(skipped, 1)
         self.assertEqual(len(eps), 1)
-        self.assertEqual(eps[0].id, "modal:ap-12345")
-        self.assertEqual(eps[0].name, "whisper-transcriber")
+        self.assertEqual(eps[0].endpoint_id, "modal:ap-12345")
+        self.assertEqual(eps[0].platform, "modal")
         self.assertEqual(eps[0].kind, "app")
         self.assertEqual(eps[0].status, "deployed")
         self.assertEqual(eps[0].url, "https://red--whisper-transcriber.modal.run")
+        self.assertEqual(eps[0].hostname, "red--whisper-transcriber.modal.run")
+        self.assertEqual(eps[0].provenance, "observed")
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -362,6 +378,7 @@ class TestModalExternalProvider(unittest.TestCase):
                 'token_secret = "as-SUPERSECRETVAL"\n',
                 encoding="utf-8",
             )
+            toml_file.chmod(0o600)
 
             # Profile inspection NEVER exposes tokens!
             prof = inspect_modal_toml_profile(toml_file)
@@ -376,7 +393,7 @@ class TestModalExternalProvider(unittest.TestCase):
             b_missing = prov_missing.collect()
             self.assertEqual(b_missing.status, "disabled")
             self.assertNotIn("SUPERSECRET", json.dumps(b_missing.to_dict()))
-            self.assertNotIn("SUPERSECRET", json.dumps(b_missing.metadata))
+            self.assertNotIn("SUPERSECRET", json.dumps(dict(b_missing.metadata)))
 
             # Installed modal binary -> invokes `modal app list --json -e main`
             fake_modal = home / "modal"
@@ -396,9 +413,11 @@ class TestModalExternalProvider(unittest.TestCase):
             b_ok = prov_ok.collect()
             self.assertEqual(b_ok.status, "ok")
             self.assertEqual(seen_cmds[0][1:], ["app", "list", "--json", "-e", "main"])
-            self.assertEqual(len(b_ok.endpoints), 1)
+            self.assertEqual(len(b_ok.observations), 1)
+            self.assertIsInstance(b_ok.observations[0], ExternalEndpointObservation)
+            self.assertEqual(b_ok.observations[0].endpoint_id, "modal:ap-12345")
             self.assertNotIn("SUPERSECRET", json.dumps(b_ok.to_dict()))
-            self.assertNotIn("SUPERSECRET", json.dumps(b_ok.metadata))
+            self.assertNotIn("SUPERSECRET", json.dumps(dict(b_ok.metadata)))
 
 
 class TestTailscaleOverlayProvider(unittest.TestCase):
@@ -468,10 +487,15 @@ class TestTailscaleOverlayProvider(unittest.TestCase):
             self.assertTrue(all(r.scope == "overlay" for r in dns_recs))
             self.assertEqual(len(dns_recs), 4)  # self IPv4+IPv6 + 2 peers
 
-            # Funnel peer classified as kind="funnel"
-            ep_by_name = {e["name"]: e for e in ts_batch.metadata["overlayEndpoints"]}
-            self.assertEqual(ep_by_name["nas"]["kind"], "funnel")
-            self.assertEqual(ep_by_name["travel-laptop"]["kind"], "overlay")
+            # Funnel peer classified as kind="funnel" and emitted as external endpoints
+            ext_eps = [o for o in ts_batch.observations if isinstance(o, ExternalEndpointObservation)]
+            self.assertEqual(len(ext_eps), 3)
+            self.assertTrue(all(e.platform == "tailscale" and e.provenance == "observed" for e in ext_eps))
+            ep_by_host = {e.hostname: e for e in ext_eps}
+            self.assertEqual(ep_by_host["nas.tail1234.ts.net"].kind, "funnel")
+            self.assertEqual(ep_by_host["travel-laptop.tail1234.ts.net"].kind, "overlay")
+            self.assertEqual(ep_by_host["nas.tail1234.ts.net"].status, "online")
+            self.assertEqual(ep_by_host["travel-laptop.tail1234.ts.net"].status, "offline")
 
             # Verify end-to-end Snapshot v3: physical LAN online/offline counts UNCHANGED!
             now = utc_now_iso()
@@ -537,6 +561,102 @@ class TestTailscaleOverlayProvider(unittest.TestCase):
                 )
                 batch = prov.collect()
                 self.assertEqual(batch.status, "auth_failed")
+        finally:
+            if old_tok is not None:
+                os.environ["CLOUDFLARE_API_TOKEN"] = old_tok
+            if old_acc is not None:
+                os.environ["CLOUDFLARE_ACCOUNT_ID"] = old_acc
+
+
+class TestExternalRegistrySnapshotIntegration(unittest.TestCase):
+    def test_cloudflare_modal_tailscale_through_registry_and_snapshot(self) -> None:
+        old_tok = os.environ.pop("CLOUDFLARE_API_TOKEN", None)
+        old_acc = os.environ.pop("CLOUDFLARE_ACCOUNT_ID", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                fake_cf = home / "cf"
+                fake_cf.write_text("#!/bin/sh\n", encoding="utf-8")
+                fake_cf.chmod(0o755)
+                fake_modal = home / "modal"
+                fake_modal.write_text("#!/bin/sh\n", encoding="utf-8")
+                fake_modal.chmod(0o755)
+                fake_ts = home / "tailscale"
+                fake_ts.write_text("#!/bin/sh\n", encoding="utf-8")
+                fake_ts.chmod(0o755)
+
+                cf = CloudflareExternalProvider(
+                    cf_binary=fake_cf,
+                    secrets_path=home / "missing-secrets.json",
+                    runner=lambda args, _t: (
+                        0,
+                        json.dumps(
+                            [
+                                {"id": "w-1", "name": "edge", "updated_on": "2026-12-21T00:00:00Z"}
+                            ]
+                        )
+                        if "workers" in args
+                        else json.dumps(
+                            {"result": [{"id": "t-1", "name": "ingress", "status": "healthy"}]}
+                        ),
+                        "",
+                    ),
+                )
+                modal = ModalExternalProvider(
+                    modal_binary=fake_modal,
+                    runner=lambda _a, _t: (
+                        0,
+                        json.dumps(
+                            [
+                                {
+                                    "App ID": "ap-1",
+                                    "Description": "relay",
+                                    "State": "deployed",
+                                    "URL": "https://relay.modal.run",
+                                }
+                            ]
+                        ),
+                        "",
+                    ),
+                )
+                ts_payload = {
+                    "BackendState": "Running",
+                    "Self": {
+                        "ID": "self-1",
+                        "HostName": "omarchy",
+                        "DNSName": "omarchy.tail1234.ts.net.",
+                        "TailscaleIPs": ["100.64.0.10"],
+                        "Online": True,
+                    },
+                }
+                ts = TailscaleOverlayProvider(
+                    tailscale_binary=fake_ts,
+                    runner=lambda _a, _t: (0, json.dumps(ts_payload), ""),
+                )
+
+                reg = ProviderRegistry()
+                reg.register(cf)
+                reg.register(modal)
+                reg.register(ts)
+                batches = reg.collect_all()
+                statuses = {b.source_id: b.status for b in batches}
+                self.assertEqual(statuses["external:cloudflare"], "ok")
+                self.assertEqual(statuses["external:modal"], "ok")
+                self.assertEqual(statuses["overlay:tailscale"], "ok")
+                for batch in batches:
+                    for obs in batch.observations:
+                        if isinstance(obs, ExternalEndpointObservation):
+                            self.assertEqual(obs.source_id, batch.source_id)
+
+                snap = build_snapshot_v3(batches)
+                self.assertEqual(validate_snapshot_v3(snap), [])
+                platforms = {e["platform"] for e in snap["externalEndpoints"]}
+                self.assertTrue({"cloudflare", "modal", "tailscale"} <= platforms)
+                hosts = {e["hostname"] for e in snap["externalEndpoints"]}
+                self.assertIn("omarchy.tail1234.ts.net", hosts)
+                self.assertIn("relay.modal.run", hosts)
+                ids = {e["endpointId"] for e in snap["externalEndpoints"]}
+                self.assertIn("cf:worker:w-1", ids)
         finally:
             if old_tok is not None:
                 os.environ["CLOUDFLARE_API_TOKEN"] = old_tok

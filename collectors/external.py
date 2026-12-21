@@ -29,11 +29,10 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
-from abc import ABC
-from dataclasses import dataclass, field
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable, Iterable
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from collectors.caddy import (
     MAX_RESPONSE_BYTES,
@@ -45,17 +44,18 @@ from collectors.providers import (
     BaseProvider,
     ClientObservation,
     DnsRecordObservation,
+    ExternalEndpointObservation,
+    ExternalProvider,
     NetworkProvider,
     ObservationBatch,
-    VALID_PROVIDER_KINDS,
-    VALID_PROVIDER_STATUSES,
+    ProxyUpstream,
+    sanitize_provider_error,
     utc_now_iso,
 )
 from collectors.traefik import load_private_secrets
 from plugin_paths import state_dir
 
 VALID_EXTERNAL_KINDS: frozenset[str] = frozenset({"worker", "app", "tunnel", "funnel", "overlay"})
-VALID_EXTERNAL_PROVIDER_KINDS: frozenset[str] = VALID_PROVIDER_KINDS | {"external"}
 
 DEFAULT_CLI_TIMEOUT_S = 8.0
 TAILSCALE_TIMEOUT_S = 4.0
@@ -63,6 +63,39 @@ CF_API_BASE = "https://api.cloudflare.com/client/v4"
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _SECRET_FIELD_RE = re.compile(r"(token|secret|password|apikey|api_key|credential|auth)", re.I)
+_SECRET_KEY_NAMES: frozenset[str] = frozenset(
+    {
+        "token",
+        "tokenid",
+        "tokensecret",
+        "apitoken",
+        "apikey",
+        "secret",
+        "secretkey",
+        "password",
+        "passwd",
+        "passphrase",
+        "credential",
+        "credentials",
+        "authorization",
+        "auth",
+        "cookie",
+        "cookies",
+        "session",
+        "jwt",
+        "bearer",
+        "xapikey",
+    }
+)
+_SECRET_KEY_SUFFIXES: tuple[str, ...] = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "credential",
+    "credentials",
+)
 _TOML_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
 _TOML_KV_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*(.+?)\s*$")
 _CF_TABLE_SEP_RE = re.compile(r"^[\s│|+\-─═]+$")
@@ -87,9 +120,9 @@ def _default_run_cli(args: list[str], timeout: float = DEFAULT_CLI_TIMEOUT_S) ->
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
-        return 124, "", f"timeout after {timeout}s"
+        return 124, "", "timeout"
     except (FileNotFoundError, OSError) as exc:
-        return 127, "", str(exc)
+        return 127, "", type(exc).__name__
 
 
 def _strip_ansi(text: str) -> str:
@@ -118,134 +151,76 @@ def _extract_json_from_cli(stdout: str) -> Any | None:
     return None
 
 
-def _redact_metadata(meta: dict[str, Any]) -> dict[str, Any]:
-    """Strip any accidentally included secret/token keys from endpoint metadata."""
-    clean: dict[str, Any] = {}
-    for k, v in (meta or {}).items():
-        ks = str(k)
-        if _SECRET_FIELD_RE.search(ks):
-            continue
-        clean[ks] = v
-    return clean
+def _is_secret_key(key: object) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+    if normalized in _SECRET_KEY_NAMES:
+        return True
+    return any(normalized.endswith(suffix) for suffix in _SECRET_KEY_SUFFIXES)
+
+
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        clean: dict[str, Any] = {}
+        for k, v in value.items():
+            if _is_secret_key(k):
+                continue
+            clean[str(k)] = _redact_value(v)
+        return clean
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(item) for item in value]
+    return value
+
+
+def _redact_metadata(meta: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Recursively strip secret-like keys from nested metadata mappings/sequences."""
+    redacted = _redact_value(meta or {})
+    return redacted if isinstance(redacted, dict) else {}
+
+
+def _hostname_from_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    try:
+        host = urlparse(url).hostname
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return normalize_fqdn(host) or None
 
 
 # ---------------------------------------------------------------------------
-# ExternalEndpoint & ExternalProvider read-only contract
+# ExternalProvider helpers (contract comes from collectors.providers)
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class ExternalEndpoint:
-    """Normalized read-only representation of an external/cloud-edge/overlay endpoint."""
-
-    id: str
-    name: str
-    provider: str
-    kind: str  # "worker" | "app" | "tunnel" | "funnel" | "overlay"
-    url: str | None = None
-    status: str = "unknown"
-    region: str | None = None
-    updatedAt: str | None = None
-    sourceId: str = ""
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if self.kind not in VALID_EXTERNAL_KINDS:
-            raise ValueError(
-                f"invalid ExternalEndpoint kind {self.kind!r}; expected one of {sorted(VALID_EXTERNAL_KINDS)}"
-            )
-        if not sanitize_plain_text(self.id):
-            raise ValueError("ExternalEndpoint.id must be non-empty")
-        if not sanitize_plain_text(self.name):
-            raise ValueError("ExternalEndpoint.name must be non-empty")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "name": self.name,
-            "provider": self.provider,
-            "kind": self.kind,
-            "url": self.url,
-            "status": self.status,
-            "region": self.region,
-            "updatedAt": self.updatedAt,
-            "sourceId": self.sourceId,
-            "metadata": _redact_metadata(self.metadata),
-        }
-
-
-@dataclass(frozen=True)
-class ExternalObservationBatch(ObservationBatch):
-    """ObservationBatch subclass accepting ``provider_kind='external'`` and ``ExternalEndpoint`` items.
-
-    Subclasses ``ObservationBatch`` directly so ``isinstance(batch, ObservationBatch)``
-    is ``True`` and ``to_coverage_dict()`` / ``to_dict()`` match Snapshot v3 seamlessly.
-    """
-
-    def __post_init__(self) -> None:
-        if self.provider_kind not in VALID_EXTERNAL_PROVIDER_KINDS:
-            raise ValueError(
-                f"invalid provider_kind {self.provider_kind!r}; "
-                f"expected one of {sorted(VALID_EXTERNAL_PROVIDER_KINDS)}"
-            )
-        if self.status not in VALID_PROVIDER_STATUSES:
-            raise ValueError(
-                f"invalid status {self.status!r}; expected one of {sorted(VALID_PROVIDER_STATUSES)}"
-            )
-
-    @property
-    def endpoints(self) -> tuple[ExternalEndpoint, ...]:
-        return tuple(obs for obs in self.observations if isinstance(obs, ExternalEndpoint))
-
-
-class ExternalProvider(BaseProvider, ABC):
-    """Strictly read-only external/cloud-edge observation provider contract.
-
-    Future providers (Fly.io, Cloudflare Tunnel, Tailscale Funnel, Railway,
-    Vercel) simply subclass ``ExternalProvider`` and emit ``ExternalEndpoint``
-    observations inside an ``ExternalObservationBatch``.
-    """
-
-    @property
-    def provider_kind(self) -> str:  # type: ignore[override]
-        return "external"
 
 
 def collect_external_endpoints(
     providers: Iterable[ExternalProvider],
-) -> tuple[list[ExternalEndpoint], list[ExternalObservationBatch]]:
+) -> tuple[list[ExternalEndpointObservation], list[ObservationBatch]]:
     """Run all ExternalProviders independently with fault isolation."""
-    all_endpoints: list[ExternalEndpoint] = []
-    batches: list[ExternalObservationBatch] = []
+    all_endpoints: list[ExternalEndpointObservation] = []
+    batches: list[ObservationBatch] = []
 
     for provider in providers:
         started = utc_now_iso()
         try:
             batch = provider.collect()
-            if not isinstance(batch, ExternalObservationBatch):
-                batch = ExternalObservationBatch(
-                    source_id=batch.source_id,
-                    provider_kind="external",
-                    started_at=batch.started_at,
-                    finished_at=batch.finished_at,
-                    status=batch.status,
-                    capabilities=batch.capabilities,
-                    error=batch.error,
-                    observations=batch.observations,
-                    metadata=dict(batch.metadata),
-                )
+            if not isinstance(batch, ObservationBatch):
+                raise TypeError(f"provider returned {type(batch).__name__} instead of ObservationBatch")
             batches.append(batch)
-            all_endpoints.extend(batch.endpoints)
+            all_endpoints.extend(
+                obs for obs in batch.observations if isinstance(obs, ExternalEndpointObservation)
+            )
         except Exception as exc:
             batches.append(
-                ExternalObservationBatch(
+                ObservationBatch(
                     source_id=provider.source_id,
-                    provider_kind="external",
+                    provider_kind=provider.provider_kind,
                     started_at=started,
                     finished_at=utc_now_iso(),
                     status="unreachable",
                     capabilities=provider.capabilities,
-                    error=f"{type(exc).__name__}: {exc}"[:240],
+                    error=sanitize_provider_error(exc),
                     observations=(),
                 )
             )
@@ -257,6 +232,17 @@ def collect_external_endpoints(
 # Cloudflare ExternalProvider (modern `cf` CLI + optional v4 API token fallback)
 # NEVER uses deprecated `wrangler`!
 # ---------------------------------------------------------------------------
+
+
+def _natural_version_key(name: str) -> tuple[tuple[int, Any], ...]:
+    parts = re.findall(r"\d+|\D+", str(name))
+    key: list[tuple[int, Any]] = []
+    for part in parts:
+        if part.isdigit():
+            key.append((0, int(part)))
+        else:
+            key.append((1, part.lower()))
+    return tuple(key)
 
 
 def find_cf_binary(
@@ -282,7 +268,7 @@ def find_cf_binary(
     ]
     mise_installs = home / ".local" / "share" / "mise" / "installs" / "npm-cf"
     if mise_installs.is_dir():
-        version_dirs = sorted(mise_installs.iterdir(), key=lambda p: p.name, reverse=True)
+        version_dirs = sorted(mise_installs.iterdir(), key=lambda p: _natural_version_key(p.name), reverse=True)
         for vdir in version_dirs:
             candidates.append(vdir / "node_modules" / ".bin" / "cf")
             candidates.append(vdir / "bin" / "cf")
@@ -311,8 +297,7 @@ def _parse_cli_table(text: str) -> list[dict[str, str]]:
     def _split_row(line: str) -> list[str]:
         if "│" in line or "|" in line:
             sep = "│" if "│" in line else "|"
-            cells = [c.strip() for c in line.strip().strip(sep).split(sep)]
-            return [c for c in cells if c != ""]
+            return [c.strip() for c in line.strip().strip(sep).split(sep)]
         return [c.strip() for c in re.split(r"\s{2,}", line.strip()) if c.strip()]
 
     headers = [h.lower().replace(" ", "_") for h in _split_row(filtered[0])]
@@ -342,6 +327,13 @@ def _extract_cf_list(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _normalize_route_url(cand: str) -> str:
+    clean = cand.strip()
+    if clean.endswith("/*"):
+        clean = clean[:-2]
+    return clean if "://" in clean else f"https://{clean.rstrip('/*')}"
+
+
 def _worker_url_from_item(item: dict[str, Any], name: str, workers_subdomain: str | None) -> str | None:
     for key in ("url", "endpoint", "primary_url"):
         val = sanitize_plain_text(item.get(key))
@@ -351,12 +343,11 @@ def _worker_url_from_item(item: dict[str, Any], name: str, workers_subdomain: st
     if isinstance(routes, list):
         for r in routes:
             if isinstance(r, str) and r.strip():
-                cand = r.strip()
-                return cand if "://" in cand else f"https://{cand.rstrip('/*')}"
+                return _normalize_route_url(r)
             if isinstance(r, dict):
                 pat = sanitize_plain_text(r.get("hostname") or r.get("pattern") or r.get("domain"))
                 if pat:
-                    return pat if "://" in pat else f"https://{pat.rstrip('/*')}"
+                    return _normalize_route_url(pat)
     sub = item.get("subdomain")
     if isinstance(sub, dict):
         sub_enabled = sub.get("enabled", True)
@@ -375,15 +366,18 @@ def parse_cf_workers_output(
     *,
     source_id: str = "external:cloudflare",
     workers_subdomain: str | None = None,
-) -> list[ExternalEndpoint]:
+    account: str | None = None,
+    observed_at: str | None = None,
+) -> list[ExternalEndpointObservation]:
     """Parse ``cf workers list`` (JSON or table) or Cloudflare v4 ``/workers/scripts`` JSON."""
+    ts = observed_at or utc_now_iso()
     if isinstance(output, str):
         parsed = _extract_json_from_cli(output)
         items = _extract_cf_list(parsed) if parsed is not None else _parse_cli_table(output)
     else:
         items = _extract_cf_list(output)
 
-    endpoints: list[ExternalEndpoint] = []
+    endpoints: list[ExternalEndpointObservation] = []
     seen: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
@@ -406,24 +400,17 @@ def parse_cf_workers_output(
         status = sanitize_plain_text(item.get("status")).lower() or "active"
         url = _worker_url_from_item(item, name, workers_subdomain)
         endpoints.append(
-            ExternalEndpoint(
-                id=eid,
-                name=name,
-                provider="cloudflare",
+            ExternalEndpointObservation(
+                endpoint_id=eid,
+                source_id=source_id,
+                platform="cloudflare",
+                observed_at=updated or ts,
+                account=sanitize_plain_text(account) or None,
                 kind="worker",
+                hostname=_hostname_from_url(url),
                 url=url,
                 status=status,
-                region="global",
-                updatedAt=updated,
-                sourceId=source_id,
-                metadata=_redact_metadata(
-                    {
-                        "workerId": raw_id,
-                        "compatibilityDate": item.get("compatibility_date"),
-                        "usageModel": item.get("usage_model"),
-                        "hasSubdomain": bool(item.get("subdomain")),
-                    }
-                ),
+                provenance="observed",
             )
         )
     return endpoints
@@ -433,15 +420,18 @@ def parse_cf_tunnels_output(
     output: str | Any,
     *,
     source_id: str = "external:cloudflare",
-) -> list[ExternalEndpoint]:
+    account: str | None = None,
+    observed_at: str | None = None,
+) -> list[ExternalEndpointObservation]:
     """Parse ``cf tunnels list --is-deleted=false`` (JSON or table) or v4 ``/cfd_tunnel`` JSON."""
+    ts = observed_at or utc_now_iso()
     if isinstance(output, str):
         parsed = _extract_json_from_cli(output)
         items = _extract_cf_list(parsed) if parsed is not None else _parse_cli_table(output)
     else:
         items = _extract_cf_list(output)
 
-    endpoints: list[ExternalEndpoint] = []
+    endpoints: list[ExternalEndpointObservation] = []
     seen: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
@@ -463,35 +453,19 @@ def parse_cf_tunnels_output(
             or item.get("updated_at")
             or item.get("created_at")
         ) or None
-        conns = item.get("connections")
-        colos: list[str] = []
-        if isinstance(conns, list):
-            for c in conns:
-                if isinstance(c, dict):
-                    colo = sanitize_plain_text(c.get("colo_name"))
-                    if colo and colo not in colos:
-                        colos.append(colo)
-
-        region = ",".join(colos) if colos else "global"
+        url = f"https://{raw_id}.cfargotunnel.com" if raw_id != name else None
         endpoints.append(
-            ExternalEndpoint(
-                id=eid,
-                name=name,
-                provider="cloudflare",
+            ExternalEndpointObservation(
+                endpoint_id=eid,
+                source_id=source_id,
+                platform="cloudflare",
+                observed_at=updated or ts,
+                account=sanitize_plain_text(account) or None,
                 kind="tunnel",
-                url=f"https://{raw_id}.cfargotunnel.com" if raw_id != name else None,
+                hostname=_hostname_from_url(url),
+                url=url,
                 status=status,
-                region=region,
-                updatedAt=updated,
-                sourceId=source_id,
-                metadata=_redact_metadata(
-                    {
-                        "tunnelId": raw_id,
-                        "tunnelType": item.get("tun_type") or "cfd_tunnel",
-                        "connectionCount": len(conns) if isinstance(conns, list) else 0,
-                        "colos": colos,
-                    }
-                ),
+                provenance="observed",
             )
         )
     return endpoints
@@ -501,15 +475,18 @@ def parse_cf_pages_output(
     output: str | Any,
     *,
     source_id: str = "external:cloudflare",
-) -> list[ExternalEndpoint]:
-    """Parse ``cf pages list`` (JSON or table) into ``ExternalEndpoint(kind='app')`` items."""
+    account: str | None = None,
+    observed_at: str | None = None,
+) -> list[ExternalEndpointObservation]:
+    """Parse ``cf pages list`` (JSON or table) into ``ExternalEndpointObservation(kind='app')`` items."""
+    ts = observed_at or utc_now_iso()
     if isinstance(output, str):
         parsed = _extract_json_from_cli(output)
         items = _extract_cf_list(parsed) if parsed is not None else _parse_cli_table(output)
     else:
         items = _extract_cf_list(output)
 
-    endpoints: list[ExternalEndpoint] = []
+    endpoints: list[ExternalEndpointObservation] = []
     seen: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
@@ -531,19 +508,22 @@ def parse_cf_pages_output(
                 url = first_dom if "://" in first_dom else f"https://{first_dom}"
         elif subdomain:
             url = subdomain if "://" in subdomain else f"https://{subdomain}"
-        updated = sanitize_plain_text(item.get("latest_deployment", {}).get("modified_on") if isinstance(item.get("latest_deployment"), dict) else item.get("created_on")) or None
+        latest = item.get("latest_deployment")
+        updated = sanitize_plain_text(
+            latest.get("modified_on") if isinstance(latest, dict) else item.get("created_on")
+        ) or None
         endpoints.append(
-            ExternalEndpoint(
-                id=eid,
-                name=name,
-                provider="cloudflare",
+            ExternalEndpointObservation(
+                endpoint_id=eid,
+                source_id=source_id,
+                platform="cloudflare",
+                observed_at=updated or ts,
+                account=sanitize_plain_text(account) or None,
                 kind="app",
+                hostname=_hostname_from_url(url),
                 url=url,
                 status="active",
-                region="global",
-                updatedAt=updated,
-                sourceId=source_id,
-                metadata=_redact_metadata({"projectName": name, "domains": domains}),
+                provenance="observed",
             )
         )
     return endpoints
@@ -655,37 +635,45 @@ class CloudflareExternalProvider(ExternalProvider):
             raw = read_limited_bytes(resp, max_bytes=MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
         return json.loads(raw) if raw else {}
 
-    def _collect_via_api(self, token: str, account_id: str) -> tuple[list[ExternalEndpoint], list[str]]:
-        endpoints: list[ExternalEndpoint] = []
+    def _collect_via_api(self, token: str, account_id: str) -> tuple[list[ExternalEndpointObservation], list[str]]:
+        endpoints: list[ExternalEndpointObservation] = []
         warnings: list[str] = []
         subdomain = self._workers_subdomain
+        acct = quote(str(account_id), safe="")
 
         if not subdomain:
             try:
-                sub_payload = self._api_get_json(f"/accounts/{account_id}/workers/subdomain", token)
+                sub_payload = self._api_get_json(f"/accounts/{acct}/workers/subdomain", token)
                 if isinstance(sub_payload, dict) and isinstance(sub_payload.get("result"), dict):
                     subdomain = sanitize_plain_text(sub_payload["result"].get("subdomain")) or None
             except Exception:
                 pass
 
-        workers_payload = self._api_get_json(f"/accounts/{account_id}/workers/scripts", token)
+        workers_payload = self._api_get_json(f"/accounts/{acct}/workers/scripts", token)
         endpoints.extend(
             parse_cf_workers_output(
                 workers_payload,
                 source_id=self.source_id,
                 workers_subdomain=subdomain,
+                account=account_id,
             )
         )
 
         if self._include_tunnels:
             try:
                 tunnels_payload = self._api_get_json(
-                    f"/accounts/{account_id}/cfd_tunnel?is_deleted=false",
+                    f"/accounts/{acct}/cfd_tunnel?is_deleted=false",
                     token,
                 )
-                endpoints.extend(parse_cf_tunnels_output(tunnels_payload, source_id=self.source_id))
-            except Exception as exc:
-                warnings.append(f"tunnels API failed: {type(exc).__name__}")
+                endpoints.extend(
+                    parse_cf_tunnels_output(
+                        tunnels_payload,
+                        source_id=self.source_id,
+                        account=account_id,
+                    )
+                )
+            except Exception:
+                warnings.append("cf_tunnels_api_failed")
 
         return endpoints, warnings
 
@@ -701,27 +689,27 @@ class CloudflareExternalProvider(ExternalProvider):
             "cfBinary": cf_bin,
             "hasApiFallback": has_api,
             "capabilities": list(self.capabilities),
-            "error": None if available else "Neither Cloudflare cf CLI nor API token+accountId configured",
+            "error": None if available else "cf_not_configured",
         }
 
-    def collect(self) -> ExternalObservationBatch:
+    def collect(self) -> ObservationBatch:
         started = utc_now_iso()
         cf_bin = self._resolve_cf_bin()
         token, acct = self._load_api_credentials()
 
         if not cf_bin and not (token and acct):
-            return ExternalObservationBatch(
+            return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
                 started_at=started,
                 finished_at=utc_now_iso(),
                 status="disabled",
                 capabilities=self.capabilities,
-                error="Neither Cloudflare cf CLI nor API token+accountId configured",
+                error="cf_not_configured",
                 observations=(),
             )
 
-        endpoints: list[ExternalEndpoint] = []
+        endpoints: list[ExternalEndpointObservation] = []
         warnings: list[str] = []
         used_mode = "cf_cli"
 
@@ -743,15 +731,15 @@ class CloudflareExternalProvider(ExternalProvider):
                     if rc_t == 0:
                         endpoints.extend(parse_cf_tunnels_output(out_t, source_id=self.source_id))
                     else:
-                        warnings.append(f"cf tunnels list rc={rc_t}: {err_t.strip()[:120]}")
+                        warnings.append("cf_tunnels_list_failed")
                 if self._include_pages:
                     rc_p, out_p, err_p = self._runner(self._cf_cmd("pages", "list"), self._timeout_s)
                     if rc_p == 0:
                         endpoints.extend(parse_cf_pages_output(out_p, source_id=self.source_id))
                     else:
-                        warnings.append(f"cf pages list rc={rc_p}: {err_p.strip()[:120]}")
+                        warnings.append("cf_pages_list_failed")
 
-                return ExternalObservationBatch(
+                return ObservationBatch(
                     source_id=self.source_id,
                     provider_kind=self.provider_kind,
                     started_at=started,
@@ -760,32 +748,32 @@ class CloudflareExternalProvider(ExternalProvider):
                     capabilities=self.capabilities,
                     error="; ".join(warnings) if warnings else None,
                     observations=tuple(endpoints),
-                    metadata={"mode": used_mode, "cfBinary": cf_bin, "warnings": warnings},
+                    metadata=_redact_metadata({"mode": used_mode, "cfBinary": cf_bin, "warnings": warnings}),
                 )
 
             # cf CLI failed — try API fallback if configured, otherwise report status honestly
             if not (token and acct):
                 combined = f"{err_w} {out_w}".strip()
                 status = "auth_failed" if _CF_AUTH_ERR_RE.search(combined) else "unreachable"
-                return ExternalObservationBatch(
+                return ObservationBatch(
                     source_id=self.source_id,
                     provider_kind=self.provider_kind,
                     started_at=started,
                     finished_at=utc_now_iso(),
                     status=status,
                     capabilities=self.capabilities,
-                    error=f"cf workers list failed (rc={rc_w}): {_strip_ansi(combined)[:180]}",
+                    error="cf_auth_failed" if status == "auth_failed" else "cf_workers_list_failed",
                     observations=(),
-                    metadata={"mode": used_mode, "cfBinary": cf_bin},
+                    metadata=_redact_metadata({"mode": used_mode, "cfBinary": cf_bin}),
                 )
-            warnings.append(f"cf CLI failed (rc={rc_w}); used API fallback")
+            warnings.append("cf_cli_failed_using_api_fallback")
 
         # Read-only Cloudflare v4 API token fallback
         used_mode = "cf_api"
         try:
             api_endpoints, api_warnings = self._collect_via_api(token, acct)
             warnings.extend(api_warnings)
-            return ExternalObservationBatch(
+            return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
                 started_at=started,
@@ -794,32 +782,32 @@ class CloudflareExternalProvider(ExternalProvider):
                 capabilities=self.capabilities,
                 error="; ".join(warnings) if warnings else None,
                 observations=tuple(api_endpoints),
-                metadata={"mode": used_mode, "warnings": warnings},
+                metadata=_redact_metadata({"mode": used_mode, "warnings": warnings}),
             )
         except urllib.error.HTTPError as exc:
             st = "auth_failed" if exc.code in (401, 403) else ("rate_limited" if exc.code == 429 else "unreachable")
-            return ExternalObservationBatch(
+            return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
                 started_at=started,
                 finished_at=utc_now_iso(),
                 status=st,
                 capabilities=self.capabilities,
-                error=f"Cloudflare API HTTP {exc.code}",
+                error=f"cf_api_http_{exc.code}",
                 observations=(),
-                metadata={"mode": used_mode},
+                metadata=_redact_metadata({"mode": used_mode}),
             )
         except Exception as exc:
-            return ExternalObservationBatch(
+            return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
                 started_at=started,
                 finished_at=utc_now_iso(),
                 status="unreachable",
                 capabilities=self.capabilities,
-                error=f"{type(exc).__name__}: {exc}"[:200],
+                error=sanitize_provider_error(exc),
                 observations=(),
-                metadata={"mode": used_mode},
+                metadata=_redact_metadata({"mode": used_mode}),
             )
 
 
@@ -852,17 +840,46 @@ def find_modal_binary(
     return None
 
 
+def _read_private_toml_text(path: Path, *, max_bytes: int = MAX_RESPONSE_BYTES) -> str | None:
+    """Read a private owner-only regular TOML file with O_NOFOLLOW and a size cap."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        import stat as _stat
+
+        if not _stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_uid != os.getuid():
+            return None
+        if st.st_mode & 0o077:
+            return None
+        if st.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            fd = -1
+            return fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def inspect_modal_toml_profile(toml_path: Path | str | None = None) -> dict[str, Any]:
     """Read non-secret profile metadata from ``~/.modal.toml``.
 
+    Applies the same O_NOFOLLOW + owner + mode-0600 policy as other secrets files.
     Strictly NEVER reads, retains, logs, or returns ``token_id`` / ``token_secret``!
     """
     path = Path(toml_path) if toml_path else (Path.home() / ".modal.toml")
     if not path.is_file():
         return {"present": False, "activeProfile": None, "environment": None}
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    text = _read_private_toml_text(path)
+    if text is None:
         return {"present": False, "activeProfile": None, "environment": None}
 
     profiles: dict[str, dict[str, str]] = {}
@@ -880,7 +897,7 @@ def inspect_modal_toml_profile(toml_path: Path | str | None = None) -> dict[str,
         if mkv and current_section is not None:
             k = mkv.group(1).strip()
             # Drop any credential/token keys immediately at parse time!
-            if _SECRET_FIELD_RE.search(k):
+            if _is_secret_key(k):
                 continue
             v = mkv.group(2).strip().strip("\"'")
             profiles[current_section][k] = v
@@ -907,8 +924,10 @@ def parse_modal_apps_output(
     *,
     source_id: str = "external:modal",
     include_stopped: bool = False,
-) -> tuple[list[ExternalEndpoint], int]:
+    observed_at: str | None = None,
+) -> tuple[list[ExternalEndpointObservation], int]:
     """Parse ``modal app list --json`` output into ``(endpoints, stopped_skipped)``."""
+    ts = observed_at or utc_now_iso()
     if isinstance(output, str):
         parsed = _extract_json_from_cli(output)
     else:
@@ -926,7 +945,7 @@ def parse_modal_apps_output(
     else:
         items = []
 
-    endpoints: list[ExternalEndpoint] = []
+    endpoints: list[ExternalEndpointObservation] = []
     stopped_skipped = 0
     seen: set[str] = set()
 
@@ -975,27 +994,20 @@ def parse_modal_apps_output(
             or item.get("Created at")
             or item.get("created_at")
         ) or None
-        tasks_raw = item.get("Tasks") if "Tasks" in item else item.get("tasks")
-        tasks_count = int(tasks_raw) if isinstance(tasks_raw, (int, float)) or (isinstance(tasks_raw, str) and tasks_raw.isdigit()) else None
+        env = sanitize_plain_text(item.get("environment") or item.get("Environment")) or None
 
         endpoints.append(
-            ExternalEndpoint(
-                id=eid,
-                name=name,
-                provider="modal",
+            ExternalEndpointObservation(
+                endpoint_id=eid,
+                source_id=source_id,
+                platform="modal",
+                observed_at=updated or ts,
+                environment=env,
                 kind="app",
+                hostname=_hostname_from_url(url),
                 url=url,
                 status=status,
-                region=sanitize_plain_text(item.get("region")) or None,
-                updatedAt=updated,
-                sourceId=source_id,
-                metadata=_redact_metadata(
-                    {
-                        "appId": app_id or None,
-                        "tasks": tasks_count,
-                        "environment": item.get("environment") or item.get("Environment"),
-                    }
-                ),
+                provenance="observed",
             )
         )
 
@@ -1063,29 +1075,31 @@ class ModalExternalProvider(ExternalProvider):
             "hasModalConfig": bool(profile_info.get("present")),
             "activeProfile": profile_info.get("activeProfile"),
             "capabilities": list(self.capabilities),
-            "error": None if available else "modal CLI not installed",
+            "error": None if available else "modal_cli_not_installed",
         }
 
-    def collect(self) -> ExternalObservationBatch:
+    def collect(self) -> ObservationBatch:
         started = utc_now_iso()
         modal_bin = self._resolve_modal_bin()
         profile_info = self._profile_info()
         env_name = self._environment or profile_info.get("environment")
 
         if not modal_bin and not self._api_url:
-            return ExternalObservationBatch(
+            return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
                 started_at=started,
                 finished_at=utc_now_iso(),
                 status="disabled",
                 capabilities=self.capabilities,
-                error="modal CLI not installed",
+                error="modal_cli_not_installed",
                 observations=(),
-                metadata={
-                    "hasModalConfig": bool(profile_info.get("present")),
-                    "activeProfile": profile_info.get("activeProfile"),
-                },
+                metadata=_redact_metadata(
+                    {
+                        "hasModalConfig": bool(profile_info.get("present")),
+                        "activeProfile": profile_info.get("activeProfile"),
+                    }
+                ),
             )
 
         if modal_bin:
@@ -1096,27 +1110,29 @@ class ModalExternalProvider(ExternalProvider):
             if rc != 0:
                 combined = f"{stderr} {stdout}".strip()
                 st = "auth_failed" if _CF_AUTH_ERR_RE.search(combined) or "token" in combined.lower() else "unreachable"
-                return ExternalObservationBatch(
+                return ObservationBatch(
                     source_id=self.source_id,
                     provider_kind=self.provider_kind,
                     started_at=started,
                     finished_at=utc_now_iso(),
                     status=st,
                     capabilities=self.capabilities,
-                    error=f"modal app list failed (rc={rc}): {_strip_ansi(combined)[:160]}",
+                    error="modal_auth_failed" if st == "auth_failed" else "modal_app_list_failed",
                     observations=(),
-                    metadata={
-                        "mode": "modal_cli",
-                        "hasModalConfig": bool(profile_info.get("present")),
-                        "activeProfile": profile_info.get("activeProfile"),
-                    },
+                    metadata=_redact_metadata(
+                        {
+                            "mode": "modal_cli",
+                            "hasModalConfig": bool(profile_info.get("present")),
+                            "activeProfile": profile_info.get("activeProfile"),
+                        }
+                    ),
                 )
             endpoints, skipped = parse_modal_apps_output(
                 stdout,
                 source_id=self.source_id,
                 include_stopped=self._include_stopped,
             )
-            return ExternalObservationBatch(
+            return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
                 started_at=started,
@@ -1124,13 +1140,15 @@ class ModalExternalProvider(ExternalProvider):
                 status="ok",
                 capabilities=self.capabilities,
                 observations=tuple(endpoints),
-                metadata={
-                    "mode": "modal_cli",
-                    "stoppedSkipped": skipped,
-                    "hasModalConfig": bool(profile_info.get("present")),
-                    "activeProfile": profile_info.get("activeProfile"),
-                    "environment": env_name,
-                },
+                metadata=_redact_metadata(
+                    {
+                        "mode": "modal_cli",
+                        "stoppedSkipped": skipped,
+                        "hasModalConfig": bool(profile_info.get("present")),
+                        "activeProfile": profile_info.get("activeProfile"),
+                        "environment": env_name,
+                    }
+                ),
             )
 
         # Optional read-only API endpoint adapter (strictly HTTPS when non-loopback)
@@ -1152,7 +1170,7 @@ class ModalExternalProvider(ExternalProvider):
                 source_id=self.source_id,
                 include_stopped=self._include_stopped,
             )
-            return ExternalObservationBatch(
+            return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
                 started_at=started,
@@ -1160,22 +1178,35 @@ class ModalExternalProvider(ExternalProvider):
                 status="ok",
                 capabilities=self.capabilities,
                 observations=tuple(endpoints),
-                metadata={
-                    "mode": "modal_api",
-                    "stoppedSkipped": skipped,
-                    "hasModalConfig": bool(profile_info.get("present")),
-                    "activeProfile": profile_info.get("activeProfile"),
-                },
+                metadata=_redact_metadata(
+                    {
+                        "mode": "modal_api",
+                        "stoppedSkipped": skipped,
+                        "hasModalConfig": bool(profile_info.get("present")),
+                        "activeProfile": profile_info.get("activeProfile"),
+                    }
+                ),
             )
-        except Exception as exc:
-            return ExternalObservationBatch(
+        except PermissionError:
+            return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
                 started_at=started,
                 finished_at=utc_now_iso(),
                 status="unreachable",
                 capabilities=self.capabilities,
-                error=f"{type(exc).__name__}: {exc}"[:200],
+                error="modal_api_requires_https",
+                observations=(),
+            )
+        except Exception as exc:
+            return ObservationBatch(
+                source_id=self.source_id,
+                provider_kind=self.provider_kind,
+                started_at=started,
+                finished_at=utc_now_iso(),
+                status="unreachable",
+                capabilities=self.capabilities,
+                error=sanitize_provider_error(exc),
                 observations=(),
             )
 
@@ -1204,7 +1235,7 @@ def parse_tailscale_status(
     *,
     source_id: str = "overlay:tailscale",
     observed_at: str | None = None,
-) -> tuple[list[ClientObservation], list[DnsRecordObservation], list[dict[str, Any]], list[ExternalEndpoint]]:
+) -> tuple[list[ClientObservation], list[DnsRecordObservation], list[dict[str, Any]], list[ExternalEndpointObservation]]:
     """Parse ``tailscale status --json`` into strictly overlay-scoped observations.
 
     CRITICAL INVARIANT:
@@ -1219,7 +1250,7 @@ def parse_tailscale_status(
     clients: list[ClientObservation] = []
     dns_records: list[DnsRecordObservation] = []
     overlay_peers: list[dict[str, Any]] = []
-    overlay_endpoints: list[ExternalEndpoint] = []
+    overlay_endpoints: list[ExternalEndpointObservation] = []
 
     if not isinstance(payload, dict):
         return clients, dns_records, overlay_peers, overlay_endpoints
@@ -1316,27 +1347,16 @@ def parse_tailscale_status(
             }
         )
         overlay_endpoints.append(
-            ExternalEndpoint(
-                id=f"ts:{node_id}",
-                name=host_name or dns_name or primary_ip,
-                provider="tailscale",
+            ExternalEndpointObservation(
+                endpoint_id=f"ts:{node_id}",
+                source_id=source_id,
+                platform="tailscale",
+                observed_at=ts,
                 kind=ep_kind,
+                hostname=dns_name,
                 url=f"https://{dns_name}" if dns_name else None,
                 status=ep_status,
-                region=sanitize_plain_text(node.get("Relay")) or None,
-                updatedAt=last_handshake or last_seen,
-                sourceId=source_id,
-                metadata=_redact_metadata(
-                    {
-                        "tailscaleIps": ts_ips,
-                        "os": os_name,
-                        "self": is_self,
-                        "active": ts_active,
-                        "exitNode": exit_node,
-                        "tags": tags,
-                        "scope": "overlay",
-                    }
-                ),
+                provenance="observed",
             )
         )
 
@@ -1382,7 +1402,7 @@ class TailscaleOverlayProvider(NetworkProvider):
             "available": bool(ts_bin),
             "tailscaleBinary": ts_bin,
             "capabilities": list(self.capabilities),
-            "error": None if ts_bin else "tailscale CLI not installed",
+            "error": None if ts_bin else "tailscale_cli_not_installed",
         }
 
     def collect(self) -> ObservationBatch:
@@ -1396,7 +1416,7 @@ class TailscaleOverlayProvider(NetworkProvider):
                 finished_at=utc_now_iso(),
                 status="disabled",
                 capabilities=self.capabilities,
-                error="tailscale CLI not installed",
+                error="tailscale_cli_not_installed",
                 observations=(),
             )
 
@@ -1409,13 +1429,13 @@ class TailscaleOverlayProvider(NetworkProvider):
                 finished_at=utc_now_iso(),
                 status="unreachable",
                 capabilities=self.capabilities,
-                error=f"tailscale status failed (rc={rc}): {stderr.strip()[:160]}",
+                error="tailscale_status_failed",
                 observations=(),
             )
 
         try:
             payload = json.loads(stdout or "{}")
-        except ValueError as exc:
+        except ValueError:
             return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
@@ -1423,7 +1443,7 @@ class TailscaleOverlayProvider(NetworkProvider):
                 finished_at=utc_now_iso(),
                 status="unreachable",
                 capabilities=self.capabilities,
-                error=f"Invalid tailscale JSON: {exc}",
+                error="invalid_tailscale_json",
                 observations=(),
             )
 
@@ -1436,7 +1456,7 @@ class TailscaleOverlayProvider(NetworkProvider):
                 finished_at=utc_now_iso(),
                 status="disabled",
                 capabilities=self.capabilities,
-                error=f"Tailscale backend state is {backend_state}",
+                error="tailscale_stopped",
                 observations=(),
                 metadata={"backendState": backend_state},
             )
@@ -1448,7 +1468,7 @@ class TailscaleOverlayProvider(NetworkProvider):
                 finished_at=utc_now_iso(),
                 status="auth_failed",
                 capabilities=self.capabilities,
-                error="Tailscale backend requires login",
+                error="tailscale_needs_login",
                 observations=(),
                 metadata={"backendState": backend_state},
             )
@@ -1467,15 +1487,17 @@ class TailscaleOverlayProvider(NetworkProvider):
             finished_at=finished,
             status="ok",
             capabilities=self.capabilities,
-            observations=tuple((*clients, *dns_records)),
-            metadata={
-                "backendState": backend_state or "Running",
-                "magicDnsSuffix": normalize_fqdn(tailnet.get("MagicDNSSuffix")),
-                "overlayPeers": overlay_peers,
-                "overlayEndpoints": [ep.to_dict() for ep in overlay_endpoints],
-                "overlayOnlineCount": sum(1 for p in overlay_peers if p["online"]),
-                "overlayTotalCount": len(overlay_peers),
-            },
+            observations=tuple((*clients, *dns_records, *overlay_endpoints)),
+            metadata=_redact_metadata(
+                {
+                    "backendState": backend_state or "Running",
+                    "magicDnsSuffix": normalize_fqdn(tailnet.get("MagicDNSSuffix")),
+                    "overlayPeers": overlay_peers,
+                    "overlayEndpoints": [ep.to_dict() for ep in overlay_endpoints],
+                    "overlayOnlineCount": sum(1 for p in overlay_peers if p["online"]),
+                    "overlayTotalCount": len(overlay_peers),
+                }
+            ),
         )
 
 

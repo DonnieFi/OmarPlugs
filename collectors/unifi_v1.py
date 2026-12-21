@@ -18,8 +18,9 @@ Security & honesty guarantees:
   - Explicitly discloses ``client_local_dns_not_inspected`` in capabilities
     because UniFi client-local DNS entries (``rest/user``) are outside
     Integration API v1 scope.
-  - Gracefully falls back to ``unifi_lib.collect_unifi`` gateway/device
-    metadata on older controllers lacking ``/dns/policies`` or Integration v1.
+  - Gracefully falls back to a strictly GET-only legacy metadata helper on
+    older controllers lacking ``/dns/policies`` or Integration v1. It never
+    calls login/POST endpoints and only uses explicit config + api_key/secrets.
 
 Pure Python 3 standard library + ``plugin_paths`` only.
 """
@@ -27,7 +28,6 @@ from __future__ import annotations
 
 import hashlib
 import http.client
-import importlib
 import ipaddress
 import json
 import os
@@ -636,16 +636,148 @@ def parse_unifi_v1_dns_policies(
 # ---------------------------------------------------------------------------
 
 
-def _default_legacy_fallback(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Lazily invoke ``unifi_lib.collect_unifi`` for older-controller device/gateway metadata."""
+def _explicit_secrets_api_key(secrets_path: Path | str | None) -> str:
+    """Read an API key ONLY from an explicitly supplied secrets path (no env/global)."""
+    if not secrets_path:
+        return ""
+    data = _read_private_secrets_file(Path(secrets_path))
+    return str(
+        data.get("apiKey")
+        or data.get("api_key")
+        or data.get("UNIFI_KEY")
+        or data.get("UNIFI_API_KEY")
+        or ""
+    ).strip()
+
+
+def _legacy_online(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().upper() in _ONLINE_DEVICE_STATES
+
+
+def _default_legacy_fallback(
+    cfg: dict[str, Any],
+    *,
+    api_key: str = "",
+    secrets_path: Path | str | None = None,
+    json_getter: Callable[[str, dict[str, str], float], Any] | None = None,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Strictly GET-only legacy controller metadata fallback.
+
+    NEVER imports or invokes ``unifi_lib`` login/POST code, and NEVER reads
+    unrelated global secrets: only explicit config + api_key/secrets_path.
+    """
+    normalized = normalize_unifi_config(cfg)
+    base = str(normalized["url"]).rstrip("/")
+    if urlparse(base).scheme.lower() != "https":
+        return {}
+    key = str(api_key or "").strip() or _explicit_secrets_api_key(secrets_path)
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if key:
+        headers["X-API-KEY"] = key
+    trust = resolve_unifi_tls_trust(normalized)
+
+    def _get(path: str) -> Any:
+        url = f"{base}{path}"
+        if json_getter is not None:
+            return json_getter(url, headers, timeout_s)
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        opener = _opener_for_trust(trust)
+        try:
+            with opener.open(req, timeout=timeout_s) as resp:
+                raw = _read_limited(resp).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            raise UniFiHttpError(exc.code, f"unifi HTTP {exc.code}") from exc
+        except Exception as exc:
+            if trust.tofu and _is_tls_verify_error(exc):
+                fp = _capture_peer_fingerprint(url, timeout=timeout_s)
+                _record_tofu_pin(trust.origin or tls_origin(url), fp)
+                pinned = replace(trust, mode="pin", fingerprint=fp, tofu=False)
+                opener = _opener_for_trust(pinned)
+                with opener.open(req, timeout=timeout_s) as resp:
+                    raw = _read_limited(resp).decode("utf-8", errors="replace")
+            else:
+                raise
+        return json.loads(raw) if raw else {}
+
+    system: dict[str, Any] = {}
     try:
-        mod = importlib.import_module("unifi_lib")
-        fn = getattr(mod, "collect_unifi", None)
-        if callable(fn):
-            return fn({"settings": {"unifi": cfg}}, [])
+        loaded = _get("/api/system")
+        if isinstance(loaded, dict):
+            system = loaded
     except Exception:
-        pass
-    return {}
+        system = {}
+
+    site = normalized["site"]
+    devices: list[dict[str, Any]] = []
+    clients: list[dict[str, Any]] = []
+    try:
+        raw_devices = _page_items(_get(f"/proxy/network/api/s/{site}/stat/device"))
+    except Exception:
+        raw_devices = []
+    for row in raw_devices:
+        mac = normalize_mac(row.get("mac"))
+        nip = normalize_ip(row.get("ip"))
+        ip = nip.ip if (nip and nip.is_lan_eligible) else None
+        if not mac and not ip:
+            continue
+        raw_type = sanitize_plain_text(row.get("type") or row.get("model")).lower()
+        features = row.get("features") if isinstance(row.get("features"), list) else []
+        feats = {str(f).lower() for f in features}
+        is_gw = (
+            "gateway" in feats
+            or bool(row.get("is_gateway"))
+            or any(tok in raw_type for tok in ("ugw", "udm", "ucg", "uxg", "gateway", "udr"))
+        )
+        devices.append(
+            {
+                "id": sanitize_plain_text(row.get("id") or row.get("_id")) or mac,
+                "name": sanitize_plain_text(row.get("name") or row.get("hostname")) or None,
+                "kind": "gateway" if is_gw else "device",
+                "mac": mac,
+                "ip": ip,
+                "state": "up" if _legacy_online(row.get("state")) else "down",
+            }
+        )
+    try:
+        raw_clients = _page_items(_get(f"/proxy/network/api/s/{site}/stat/sta"))
+    except Exception:
+        raw_clients = []
+    for row in raw_clients:
+        mac = normalize_mac(row.get("mac"))
+        nip = normalize_ip(row.get("ip"))
+        ip = nip.ip if (nip and nip.is_lan_eligible) else None
+        if not mac and not ip:
+            continue
+        wireless = row.get("is_wired") is False or bool(row.get("wireless"))
+        clients.append(
+            {
+                "name": sanitize_plain_text(row.get("name") or row.get("hostname")) or None,
+                "hostname": sanitize_plain_text(row.get("hostname")) or None,
+                "ip": ip,
+                "mac": mac,
+                "wireless": wireless,
+            }
+        )
+
+    hardware = system.get("hardware") if isinstance(system.get("hardware"), dict) else {}
+    short = sanitize_plain_text(hardware.get("shortname") or system.get("shortname")) or None
+    model = sanitize_plain_text(system.get("model")) or short
+    mac_sys = normalize_mac(system.get("mac"))
+    return {
+        "ok": bool(system or devices or clients),
+        "url": base,
+        "name": sanitize_plain_text(system.get("name") or system.get("hostname")) or None,
+        "model": model,
+        "shortname": short,
+        "mac": mac_sys,
+        "devices": devices,
+        "clients": clients,
+    }
 
 
 class UniFiV1Client:
@@ -666,7 +798,7 @@ class UniFiV1Client:
         self._explicit_api_key = str(api_key or "").strip() or None
         self._timeout_s = float(timeout_s)
         self._json_getter = json_getter
-        self._fallback_collector = fallback_collector or _default_legacy_fallback
+        self._fallback_collector = fallback_collector
         self._cached_site_id: str | None = None
 
     @property
@@ -771,7 +903,16 @@ class UniFiV1Client:
 
     def collect_legacy_metadata(self) -> dict[str, Any]:
         try:
-            res = self._fallback_collector(self.config)
+            if self._fallback_collector is not None:
+                res = self._fallback_collector(self.config)
+            else:
+                key = self._explicit_api_key or _explicit_secrets_api_key(self._secrets_path)
+                res = _default_legacy_fallback(
+                    self._cfg,
+                    api_key=key,
+                    json_getter=self._json_getter,
+                    timeout_s=self._timeout_s,
+                )
             return res if isinstance(res, dict) else {}
         except Exception:
             return {}

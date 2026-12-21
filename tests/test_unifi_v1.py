@@ -10,8 +10,10 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -505,6 +507,139 @@ class TestUniFiV1SecurityAndTls(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_legacy_fallback_is_get_only_and_ignores_global_secrets(self) -> None:
+        if shutil.which("openssl") is None:
+            self.skipTest("openssl not installed")
+
+        methods: list[str] = []
+        paths: list[str] = []
+        keys: list[str] = []
+        legacy_called = {"called": False}
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def _handle(self) -> None:
+                methods.append(self.command)
+                paths.append(self.path)
+                keys.append(self.headers.get("X-API-KEY", ""))
+                if "/proxy/network/integration/v1/sites" in self.path and "/clients" not in self.path and "/devices" not in self.path and "/dns/policies" not in self.path:
+                    body = json.dumps({"data": [{"id": "site-1", "internalReference": "default"}]}).encode()
+                    status = 200
+                elif "/integration/v1/" in self.path:
+                    body = b"{}"
+                    status = 404 if "/clients" in self.path or "/dns/policies" in self.path else 501
+                elif self.path == "/api/system":
+                    body = json.dumps(
+                        {"name": "redUltra", "model": "UCG Ultra", "hardware": {"shortname": "UDRULT"}, "mac": "1c:6a:1b:18:b4:d9"}
+                    ).encode()
+                    status = 200
+                elif self.path.endswith("/stat/device"):
+                    body = json.dumps(
+                        {"data": [{"id": "d1", "name": "redUltra", "type": "UDM", "mac": "1c:6a:1b:18:b4:d9", "ip": "192.168.1.1", "state": 1}]}
+                    ).encode()
+                    status = 200
+                elif self.path.endswith("/stat/sta"):
+                    body = json.dumps(
+                        {"data": [{"name": "laptop", "hostname": "laptop.lan", "ip": "192.168.1.55", "mac": "18:c0:4d:00:00:55", "is_wired": True}]}
+                    ).encode()
+                    status = 200
+                else:
+                    body = b"{}"
+                    status = 404
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._handle()
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._handle()
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        fake_mod = types.ModuleType("unifi_lib")
+
+        def _forbidden(*_a, **_k):
+            legacy_called["called"] = True
+            raise AssertionError("legacy unifi_lib login/POST path must never be called")
+
+        fake_mod.collect_unifi = _forbidden  # type: ignore[attr-defined]
+        fake_mod._via_login = _forbidden  # type: ignore[attr-defined]
+        old_mod = sys.modules.get("unifi_lib")
+        sys.modules["unifi_lib"] = fake_mod
+        old_xdg = os.environ.get("XDG_STATE_HOME")
+        old_k1 = os.environ.pop("UNIFI_KEY", None)
+        old_k2 = os.environ.pop("UNIFI_API_KEY", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                os.environ["XDG_STATE_HOME"] = str(base / "state")
+                global_dir = base / "state" / "lanarchy"
+                global_dir.mkdir(parents=True)
+                global_secrets = global_dir / "unifi-secrets.json"
+                global_secrets.write_text(
+                    json.dumps({"apiKey": "GLOBAL-API-KEY", "username": "admin", "password": "GLOBAL-PASSWORD"}),
+                    encoding="utf-8",
+                )
+                global_secrets.chmod(0o600)
+
+                key_path, cert_path, fingerprint = _generate_self_signed_cert(base)
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+                httpd.handle_error = lambda *args, **kwargs: None
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(str(cert_path), str(key_path))
+                httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+                port = httpd.server_address[1]
+                thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    url = f"https://127.0.0.1:{port}"
+                    net_prov = UniFiNetworkProvider(
+                        config={"url": url, "fingerprint": fingerprint},
+                        api_key="EXPLICIT-KEY",
+                    )
+                    net_batch = net_prov.collect()
+                    self.assertEqual(net_batch.status, "partial")
+                    self.assertTrue(net_batch.metadata["fallbackUsed"])
+                    self.assertTrue(any(o.is_gateway and o.name == "redUltra" for o in net_batch.observations))
+                    self.assertTrue(any(o.name == "laptop" and o.ip == "192.168.1.55" for o in net_batch.observations))
+
+                    dns_prov = UniFiDnsProvider(
+                        config={"url": url, "fingerprint": fingerprint},
+                        api_key="EXPLICIT-KEY",
+                    )
+                    dns_batch = dns_prov.collect()
+                    self.assertEqual(dns_batch.status, "partial")
+                    self.assertTrue(dns_batch.metadata["fallbackUsed"])
+
+                    self.assertFalse(legacy_called["called"])
+                    self.assertTrue(methods)
+                    self.assertTrue(all(m == "GET" for m in methods), methods)
+                    self.assertNotIn("/api/auth/login", paths)
+                    self.assertTrue(all(k == "EXPLICIT-KEY" for k in keys), keys)
+                    for payload in (json.dumps(net_batch.to_dict()), json.dumps(dns_batch.to_dict())):
+                        self.assertNotIn("GLOBAL-API-KEY", payload)
+                        self.assertNotIn("GLOBAL-PASSWORD", payload)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+        finally:
+            if old_mod is None:
+                sys.modules.pop("unifi_lib", None)
+            else:
+                sys.modules["unifi_lib"] = old_mod
+            if old_xdg is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = old_xdg
+            if old_k1 is not None:
+                os.environ["UNIFI_KEY"] = old_k1
+            if old_k2 is not None:
+                os.environ["UNIFI_API_KEY"] = old_k2
 
     def test_http_401_and_429_map_to_auth_failed_and_rate_limited(self) -> None:
         prov_401 = UniFiDnsProvider(

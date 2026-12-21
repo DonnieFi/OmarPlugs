@@ -10,9 +10,9 @@ Item {
 
     property bool vertical: false
     property string fixedEdge: "center"
-    property int barSize: Commons.Style.bar.sizeHorizontal
+    property int barSize: theme.barSizeHorizontal
     property color foreground: Commons.Color.foreground
-    property string fontFamily: Commons.Style.font.family
+    property string fontFamily: theme.fontFamily
     // "hosts" | "attention" | "dns" | "minimal"
     property string mode: "hosts"
     property var summary: ({})
@@ -24,15 +24,16 @@ Item {
 
     readonly property int hostCount: Number(root.summary && root.summary.hostCount) || 0
     readonly property int dnsRecordCount: Number(root.summary && root.summary.dnsRecordCount) || 0
+    readonly property int dnsDistinctOwners: Number(root.summary && root.summary.dnsDistinctOwners) || 0
     readonly property int dnsDiffCount: Number(root.summary && root.summary.dnsDiffCount) || 0
     readonly property int downCount: Number(root.summary && root.summary.downCount) || 0
-    readonly property int degradedCount: Number(root.summary && root.summary.degradedCount) || 0
     readonly property int resolverDownCount: Number(root.summary && root.summary.resolverDownCount) || 0
     readonly property int attentionCount: Number(root.summary && root.summary.attentionCount) || 0
+    readonly property string healthStatus: String((root.summary && (root.summary.healthStatus || root.summary.overallStatus)) || "waiting")
 
-    readonly property bool hasDown: root.downCount > 0 || root.resolverDownCount > 0
+    readonly property bool hasDown: root.downCount > 0 || root.resolverDownCount > 0 || root.healthStatus === "degraded" || root.healthStatus === "down" || root.healthStatus === "unavailable"
     readonly property bool hasDnsIssue: root.dnsDiffCount > 0 || root.resolverDownCount > 0
-    readonly property bool hasAttention: root.attentionCount > 0
+    readonly property bool hasAttention: root.attentionCount > 0 || root.hasDown || root.healthStatus === "attention"
 
     readonly property color alertTone: theme.barDownFor(root.foreground)
     readonly property color cautionTone: theme.barCautionFor(root.foreground)
@@ -40,17 +41,19 @@ Item {
     readonly property string rawReadoutText: {
         if (root.mode === "minimal") return ""
         if (root.isStale && root.compactStaleAge !== "") return root.compactStaleAge
-        if (root.hasDnsIssue && (root.mode === "dns" || (root.downCount === 0 && root.degradedCount === 0)))
+        if (root.hasDnsIssue && (root.mode === "dns" || (root.downCount === 0 && root.healthStatus !== "degraded"))) {
             return "DNS"
-        if (root.hasAttention) return String(root.attentionCount) + "!"
+        }
+        if (root.hasAttention) {
+            return root.attentionCount > 0 ? (String(root.attentionCount) + "!") : "!"
+        }
         if (root.mode === "attention") return ""
-        if (root.mode === "dns") return root.dnsRecordCount > 0 ? String(root.dnsRecordCount) : ""
+        if (root.mode === "dns") {
+            const count = root.dnsDistinctOwners > 0 ? root.dnsDistinctOwners : root.dnsRecordCount
+            return count > 0 ? String(count) : ""
+        }
         return root.hostCount > 0 ? String(root.hostCount) : ""
     }
-
-    // Suppress text on narrow vertical bars so the Castle Socket stays crisp.
-    readonly property bool compactVertical: root.vertical && root.barSize < Commons.Style.space(26)
-    readonly property bool showText: !root.compactVertical && root.rawReadoutText !== ""
 
     readonly property real iconPx: Math.max(
         Commons.Style.space(12),
@@ -58,8 +61,8 @@ Item {
     )
     readonly property real itemGap: Commons.Style.space(4)
     readonly property real textPixelSize: root.vertical
-        ? Commons.Style.font.caption
-        : Commons.Style.font.bodySmall
+        ? theme.fontCaption
+        : theme.fontBodySmall
 
     FontMetrics {
         id: readoutMetrics
@@ -68,11 +71,21 @@ Item {
         font.bold: root.hasAttention
     }
 
+    readonly property real measuredRawWidth: root.rawReadoutText !== ""
+        ? Math.ceil(readoutMetrics.advanceWidth(root.rawReadoutText))
+        : 0
+
+    // On vertical bars, measure readout width against actual cross-axis barSize
+    // (minus optical margins) so wide counts never overflow narrow vertical bars.
+    readonly property real verticalMaxTextWidth: Math.max(0, root.barSize - Commons.Style.space(4))
+    readonly property bool verticalTextFits: !root.vertical
+        || (root.barSize >= Commons.Style.space(26) && root.measuredRawWidth <= root.verticalMaxTextWidth)
+    readonly property bool showText: root.rawReadoutText !== "" && root.verticalTextFits
+
     readonly property real reservedTextWidth: root.showText
-        ? Math.max(
-            Math.ceil(readoutMetrics.advanceWidth(root.rawReadoutText)),
-            Math.ceil(readoutMetrics.advanceWidth(root.vertical ? "99" : "88"))
-        )
+        ? (root.vertical
+            ? Math.min(root.verticalMaxTextWidth, root.measuredRawWidth)
+            : Math.max(root.measuredRawWidth, Math.ceil(readoutMetrics.advanceWidth("88"))))
         : 0
 
     readonly property real reservedTextHeight: root.showText
@@ -84,7 +97,7 @@ Item {
     readonly property color labelColor: {
         if (root.hasDown) return root.alertTone
         if (root.hasAttention || root.hasDnsIssue) return root.cautionTone
-        if (root.isStale) return Commons.Util.alpha(root.foreground, 0.65)
+        if (root.isStale) return Commons.Util.alpha(root.foreground, 0.72)
         return root.foreground
     }
 

@@ -3,20 +3,23 @@ import Quickshell
 import Quickshell.Io
 import qs.Commons as Commons
 
-// Idempotent daemon launcher + safe argv-only action bridge.
-// Lives outside lazy panel content so the bar stays current before first open.
+// Idempotent daemon supervisor + safe argv-only action bridge.
+// Only daemon.py schedules collection, subject to gate_lib.
 QtObject {
     id: root
 
     required property string pluginDir
     required property string stateDir
     property bool panelOpen: false
+    // Multi-monitor guard: only the primary widget instance supervises daemon.py.
+    property bool isPrimaryInstance: true
 
     readonly property bool daemonRunning: daemonProc.running
-    readonly property bool refreshing: refreshProc.running
+    property bool daemonFailed: false
     property string lastActionMessage: ""
     property string lastActionError: ""
     property int _restartAttempts: 0
+    readonly property int maxRestartAttempts: 5
 
     // Keep CPython bytecode outside the watched plugin directory so importing
     // Python modules never triggers omarchy-shell plugin hot-reloads.
@@ -27,7 +30,7 @@ QtObject {
     signal actionFailed(string error)
 
     function ensureDaemon() {
-        if (!root.pluginDir || daemonProc.running) return
+        if (!root.isPrimaryInstance || !root.pluginDir || daemonProc.running || restartTimer.running || root.daemonFailed) return
         daemonProc.command = ["python3", root.pluginDir + "/daemon.py"]
         daemonProc.running = true
     }
@@ -38,24 +41,26 @@ QtObject {
         heartbeatProc.running = true
     }
 
+    // Manual refresh can retry a terminal failure once. Only sustained uptime
+    // replenishes the automatic retry budget. Never fake a panel heartbeat.
     function requestRefresh() {
+        if (root.daemonFailed) {
+            root.daemonFailed = false
+            root.lastActionError = ""
+        }
         root.ensureDaemon()
-        root.touchHeartbeat()
         root.refreshRequested()
-        if (!root.pluginDir || refreshProc.running) return
-        refreshProc.command = ["python3", root.pluginDir + "/probe.py"]
-        refreshProc.running = true
     }
 
     function _sanitizeHostTarget(raw) {
-        var s = String(raw || "").trim()
+        const s = String(raw || "").trim()
         if (!s || s.charAt(0) === "-") return ""
         if (!/^[A-Za-z0-9._:@%\[\]-]+$/.test(s)) return ""
         return s
     }
 
     function openSsh(rawTarget) {
-        var target = _sanitizeHostTarget(rawTarget)
+        const target = _sanitizeHostTarget(rawTarget)
         if (!target) {
             root.lastActionError = "No valid SSH target"
             root.actionFailed(root.lastActionError)
@@ -73,7 +78,7 @@ QtObject {
     }
 
     function copyText(rawValue, label) {
-        var text = String(rawValue || "").trim()
+        const text = String(rawValue || "").trim()
         if (!text) {
             root.lastActionError = "Nothing to copy"
             root.actionFailed(root.lastActionError)
@@ -87,7 +92,7 @@ QtObject {
     }
 
     function openHttps(rawTarget) {
-        var s = String(rawTarget || "").trim()
+        const s = String(rawTarget || "").trim()
         if (!s) {
             root.lastActionError = "No URL available"
             root.actionFailed(root.lastActionError)
@@ -107,6 +112,13 @@ QtObject {
             root.actionFailed(root.lastActionError)
             return false
         }
+        // Strip any embedded userinfo@ credentials before launching xdg-open.
+        url = url.replace(/^(https?:\/\/)[^/?#]*@/i, "$1")
+        if (!/^https?:\/\/[^/?#@\s\\]+(?:[/?#]|$)/i.test(url)) {
+            root.lastActionError = "Invalid URL"
+            root.actionFailed(root.lastActionError)
+            return false
+        }
         Commons.Util.execArgv(["xdg-open", url])
         root.lastActionError = ""
         root.lastActionMessage = "Opened " + url
@@ -115,7 +127,7 @@ QtObject {
     }
 
     function sendWake(rawMac) {
-        var mac = String(rawMac || "").trim().toLowerCase()
+        const mac = String(rawMac || "").trim().toLowerCase()
         if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(mac)) {
             root.lastActionError = "Invalid MAC address"
             root.actionFailed(root.lastActionError)
@@ -132,25 +144,32 @@ QtObject {
         environment: root.pyEnv
         stdout: StdioCollector { waitForEnd: false }
         stderr: StdioCollector { waitForEnd: false }
-        onRunningChanged: {
-            if (running) root._restartAttempts = 0
-        }
         onExited: function(exitCode) {
             // Exit 0 means another instance holds .daemon.lock or daemon exited cleanly.
             if (exitCode === 0) return
-            if (root._restartAttempts < 5) {
+            if (root._restartAttempts < root.maxRestartAttempts) {
                 root._restartAttempts++
+                restartTimer.interval = Math.min(60000, 1500 * Math.pow(2, root._restartAttempts - 1))
                 restartTimer.restart()
+            } else {
+                root.daemonFailed = true
+                root.lastActionError = "Collector daemon exited repeatedly"
+                root.actionFailed(root.lastActionError)
             }
         }
     }
 
-    property Process _refreshProc: Process {
-        id: refreshProc
-        environment: root.pyEnv
-        stdout: StdioCollector { waitForEnd: true }
-        stderr: StdioCollector { waitForEnd: true }
-        onExited: root.refreshRequested()
+    // Reset restart backoff ONLY after 30s of sustained healthy uptime so a
+    // crash-looping daemon cannot restart indefinitely.
+    property Timer _healthyTimer: Timer {
+        id: healthyTimer
+        interval: 30000
+        repeat: false
+        running: daemonProc.running && root._restartAttempts > 0
+        onTriggered: {
+            root._restartAttempts = 0
+            root.daemonFailed = false
+        }
     }
 
     property Process _heartbeatProc: Process {
@@ -163,7 +182,7 @@ QtObject {
         stdout: StdioCollector {
             waitForEnd: true
             onStreamFinished: {
-                var data = {}
+                let data = {}
                 try { data = JSON.parse(text || "{}") || {} } catch (e) { data = {} }
                 if (data.ok) {
                     root.lastActionError = ""
@@ -190,10 +209,7 @@ QtObject {
         interval: 400
         running: true
         repeat: false
-        onTriggered: {
-            root.ensureDaemon()
-            root.refreshRequested()
-        }
+        onTriggered: root.ensureDaemon()
     }
 
     property Timer _heartbeatTimer: Timer {
@@ -205,9 +221,15 @@ QtObject {
         onTriggered: root.touchHeartbeat()
     }
 
+    onIsPrimaryInstanceChanged: {
+        if (root.isPrimaryInstance) bootTimer.restart()
+        else restartTimer.stop()
+    }
+
     Component.onDestruction: {
         bootTimer.stop()
         restartTimer.stop()
+        healthyTimer.stop()
         heartbeatTimer.stop()
     }
 }

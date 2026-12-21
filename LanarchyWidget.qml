@@ -1,6 +1,6 @@
 import QtQuick
 import Quickshell
-import Quickshell.Io
+import Quickshell.Hyprland
 import qs.Commons as Commons
 import qs.Ui as Ui
 import "ui" as LanarchyUi
@@ -8,29 +8,55 @@ import "model" as LanarchyModel
 import "model/Format.js" as Format
 
 // Omarchy 4.6.1 BarWidget root entry point for Lanarchy (donnie.homelab-mesh).
-// Hosts SnapshotStore, CollectorBridge, NavigationState, and IpcHandler outside
-// lazy panel content so the bar stays honest and lightweight before first open.
+// Hosts SnapshotStore, CollectorBridge, NavigationState, and Commons.ShellIpc
+// outside lazy panel content so the bar stays honest and lightweight before first open.
 Ui.BarWidget {
     id: root
+
+    LanarchyUi.Theme { id: theme }
 
     moduleName: "donnie.homelab-mesh"
     readonly property bool acceptsUnderFullscreen: true
 
-    readonly property color barForeground: root.bar ? root.bar.barForeground : Commons.Color.foreground
-    readonly property string fontFamily: root.bar && root.bar.fontFamily
-        ? root.bar.fontFamily
-        : Commons.Style.font.family
+    readonly property Ui.PluginBarApi barApi: root.bar as Ui.PluginBarApi
+    readonly property color barForeground: root.barApi ? root.barApi.barForeground : Commons.Color.foreground
+    readonly property string fontFamily: root.barApi && root.barApi.fontFamily
+        ? root.barApi.fontFamily
+        : theme.fontFamily
+
+    // ShellIpc elects one live handler and hands leadership to the next
+    // monitor on removal. Use the same election for daemon supervision.
+    readonly property bool isPrimaryInstance: ipc.enabled
+    readonly property string screenName: root.Screen.name
+
+    function peers() {
+        const widgets = root.barApi ? root.barApi.moduleWidgets(root.moduleName) : []
+        return widgets.length ? widgets : [root]
+    }
+
+    function focusedWidget() {
+        const monitor = Hyprland.focusedMonitor
+        if (monitor) {
+            for (const widget of root.peers()) {
+                if (widget.screenName === monitor.name) return widget
+            }
+        }
+        return root
+    }
 
     readonly property string pluginDir: {
-        var u = String(Qt.resolvedUrl("manifest.json"))
-        if (u.indexOf("file://") === 0) u = u.replace(/^file:\/\/(localhost)?/, "")
-        var cut = u.lastIndexOf("/")
+        let u = String(Qt.resolvedUrl("manifest.json"))
+        if (u.indexOf("file://") === 0) {
+            u = u.replace(/^file:\/\/(localhost)?/, "")
+            try { u = decodeURIComponent(u) } catch (e) {}
+        }
+        const cut = u.lastIndexOf("/")
         return cut >= 0 ? u.substring(0, cut) : u
     }
 
     readonly property string stateDir: {
-        var xdg = String(Quickshell.env("XDG_STATE_HOME") || "")
-        var base = xdg !== "" ? xdg : (String(Quickshell.env("HOME") || "") + "/.local/state")
+        const xdg = String(Quickshell.env("XDG_STATE_HOME") || "")
+        const base = xdg !== "" ? xdg : (String(Quickshell.env("HOME") || "") + "/.local/state")
         return base + "/lanarchy"
     }
 
@@ -42,12 +68,13 @@ Ui.BarWidget {
     readonly property real openPanelIndicatorWidth: Math.max(Commons.Style.space(12), readout.implicitWidth)
     readonly property real openPanelIndicatorHeight: Math.max(
         Commons.Style.space(10),
-        Math.round(Commons.Style.bar.iconSlot * 0.55)
+        Math.round(theme.barIconSlot * 0.55)
     )
 
     function open() {
         if (root.menuOpen) root.menuOpen = false
         if (!root.opened) root.opened = true
+        snapshotStore.touchNow()
         collectorBridge.ensureDaemon()
         snapshotStore.reload()
     }
@@ -69,9 +96,16 @@ Ui.BarWidget {
         Qt.callLater(function() { root.popoutSwitchClosing = false })
     }
 
+    function reloadSnapshot() {
+        snapshotStore.reload()
+    }
+
     function refresh() {
         collectorBridge.requestRefresh()
-        snapshotStore.reload()
+    }
+
+    function refreshOwner() {
+        if (root.isPrimaryInstance) root.refresh()
     }
 
     function openDestination(viewName) {
@@ -79,12 +113,9 @@ Ui.BarWidget {
         root.open()
     }
 
-    // ---- Readout mode (persists inline to shell.json when supported) ----
-    property string localReadoutOverride: ""
+    // ---- Readout mode (authoritative shell.json setting, matching clock/BarWidget) ----
     readonly property string readoutMode: {
-        var m = root.localReadoutOverride !== ""
-            ? root.localReadoutOverride
-            : String(root.setting("barReadout", "hosts"))
+        const m = String(root.setting("barReadout", "hosts"))
         if (m === "hosts" || m === "attention" || m === "dns" || m === "minimal") return m
         return "hosts"
     }
@@ -92,22 +123,23 @@ Ui.BarWidget {
     function setReadoutMode(mode) {
         const m = String(mode || "hosts")
         if (m !== "hosts" && m !== "attention" && m !== "dns" && m !== "minimal") return
-        root.localReadoutOverride = m
+        if (m === root.readoutMode) return
         const entry = { id: root.moduleName }
         for (const key in root.settings) {
             if (key !== "id") entry[key] = root.settings[key]
         }
         entry.barReadout = m
         root.settings = entry
-        if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function") {
-            root.bar.shell.updateEntryInline(root.moduleName, entry)
+        if (root.barApi && root.barApi.shell && typeof root.barApi.shell.updateEntryInline === "function") {
+            root.barApi.shell.updateEntryInline(root.moduleName, entry)
         }
     }
 
-    // Honest multi-line tooltip: omits DNS lines when no DNS source exists and
-    // never claims "all up" on incomplete data.
+    // Honest multi-line tooltip: distinguishes DNS names from total records,
+    // omits DNS lines when no DNS source exists, and never claims "all up".
     readonly property string tooltipText: {
         const lines = [i18nStrings.t("bar.tooltip.title", "Lanarchy")]
+        if (collectorBridge.daemonFailed) lines.push(i18nStrings.t("collector.failed", "Collector stopped. Refresh to retry."))
         if (!snapshotStore.loaded) {
             lines.push(i18nStrings.t("bar.tooltip.waiting", "Observing local network…"))
             return lines.join("\n")
@@ -116,15 +148,23 @@ Ui.BarWidget {
         lines.push(i18nStrings.tn("bar.tooltip.hosts", s.hostCount, "%1 hosts observed")
             .arg(Commons.I18n.formatNumber(s.hostCount)))
         if (s.dnsRecordCount > 0) {
-            lines.push(i18nStrings.tn("bar.tooltip.dnsNames", s.dnsRecordCount, "%1 local DNS names")
-                .arg(Commons.I18n.formatNumber(s.dnsRecordCount)))
+            if (s.dnsDistinctOwners > 0 && s.dnsDistinctOwners !== s.dnsRecordCount) {
+                lines.push(
+                    i18nStrings.tn("bar.tooltip.dnsOwners", s.dnsDistinctOwners, "%1 distinct DNS names")
+                        .arg(Commons.I18n.formatNumber(s.dnsDistinctOwners))
+                    + " (" + Commons.I18n.formatNumber(s.dnsRecordCount) + " records)"
+                )
+            } else {
+                lines.push(i18nStrings.tn("bar.tooltip.dnsRecords", s.dnsRecordCount, "%1 local DNS records")
+                    .arg(Commons.I18n.formatNumber(s.dnsRecordCount)))
+            }
         }
         if (snapshotStore.resolvers.length > 0) {
             const resBits = []
             for (let i = 0; i < snapshotStore.resolvers.length; i++) {
                 const r = snapshotStore.resolvers[i]
                 if (!r) continue
-                const label = String(r.name || r.address || "DNS")
+                const label = String(r.name || r.address || "DNS").replace(/</g, "‹").replace(/>/g, "›")
                 if (r.status === "down") resBits.push(label + " " + i18nStrings.t("resolver.noResponse", "No response"))
                 else if (Format.isValidNumber(r.rttMs)) resBits.push(label + " " + Format.formatRtt(r.rttMs))
                 else resBits.push(label)
@@ -132,7 +172,7 @@ Ui.BarWidget {
             if (resBits.length > 0) lines.push(resBits.join(" · "))
         }
         if (s.dnsDiffCount > 0) {
-            lines.push(i18nStrings.tn("bar.tooltip.differs", s.dnsDiffCount, "%1 DNS records differ")
+            lines.push(i18nStrings.tn("bar.tooltip.differs", s.dnsDiffCount, "%1 DNS differences")
                 .arg(Commons.I18n.formatNumber(s.dnsDiffCount)))
         } else if (s.attentionCount > 0) {
             lines.push(i18nStrings.tn("bar.tooltip.incidents", s.attentionCount, "%1 items need attention")
@@ -171,23 +211,32 @@ Ui.BarWidget {
         pluginDir: root.pluginDir
         stateDir: root.stateDir
         panelOpen: root.opened
-        onRefreshRequested: snapshotStore.reload()
+        isPrimaryInstance: root.isPrimaryInstance
+        onRefreshRequested: {
+            for (const widget of root.peers()) {
+                if (root.isPrimaryInstance) widget.reloadSnapshot()
+                else widget.refreshOwner()
+            }
+        }
     }
 
-    IpcHandler {
+    // Native multi-monitor deduplicated IPC (matches clock/BarWidget.qml).
+    Commons.ShellIpc {
+        id: ipc
         target: "lanarchy"
 
-        function open(): void { root.open() }
-        function close(): void { root.close() }
-        function toggle(): void { root.toggle() }
-        function refresh(): void { root.broadcast("refresh") }
-        function atlas(): void { root.openDestination("atlas") }
-        function ledger(): void { root.openDestination("ledger") }
-        function sources(): void { root.openDestination("sources") }
+        function open(): void { root.focusedWidget().open() }
+        function close(): void { root.broadcast("close") }
+        function toggle(): void { root.focusedWidget().toggle() }
+        function refresh(): void { root.refresh() }
+        function atlas(): void { root.focusedWidget().openDestination("atlas") }
+        function ledger(): void { root.focusedWidget().openDestination("ledger") }
+        function sources(): void { root.focusedWidget().openDestination("sources") }
         function setReadout(mode: string): void { root.setReadoutMode(mode) }
         function status(): string {
             return JSON.stringify({
                 loaded: snapshotStore.loaded,
+                daemonFailed: collectorBridge.daemonFailed,
                 schemaVersion: snapshotStore.schemaVersion,
                 activeView: navState.activeView,
                 readoutMode: root.readoutMode,
@@ -216,7 +265,7 @@ Ui.BarWidget {
                 if (root.opened) root.close()
                 root.menuOpen = !root.menuOpen
             } else if (mouseButton === Qt.MiddleButton) {
-                root.broadcast("refresh")
+                root.refresh()
             } else {
                 root.toggle()
             }
@@ -242,7 +291,7 @@ Ui.BarWidget {
     LanarchyPanel {
         id: panelHost
         anchorItem: button
-        bar: root.bar
+        bar: root.barApi
         hostWidget: root
         store: snapshotStore
         navigation: navState
@@ -263,7 +312,7 @@ Ui.BarWidget {
         readoutMode: root.readoutMode
         onViewSelected: function(viewName) { root.openDestination(viewName) }
         onReadoutModeSelected: function(mode) { root.setReadoutMode(mode) }
-        onRefreshSelected: root.broadcast("refresh")
+        onRefreshSelected: root.refresh()
         onClosed: root.menuOpen = false
     }
 }

@@ -132,8 +132,8 @@ QtObject {
 
     function loadFallback() {
         if (root._usingDedicatedV3File) return
-        root._allowFallback = true
-        defaultSnapshotFile.reload()
+        if (root._allowFallback) defaultSnapshotFile.reload()
+        else root._allowFallback = true  // Setting the path starts the first read.
     }
 
     function hostById(id) {
@@ -214,6 +214,7 @@ QtObject {
     property FileView _v3SnapshotView: FileView {
         id: v3SnapshotFile
         path: root.v3SnapshotPath
+        preload: true
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -227,6 +228,7 @@ QtObject {
     property FileView _defaultSnapshotView: FileView {
         id: defaultSnapshotFile
         path: root._allowFallback && !root._usingDedicatedV3File ? root.snapshotPath : ""
+        preload: true
         watchChanges: true
         printErrors: false
         onFileChanged: {

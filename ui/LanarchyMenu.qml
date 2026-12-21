@@ -3,9 +3,12 @@ import qs.Commons as Commons
 import qs.Ui as Ui
 
 // Compact native right-click menu built strictly on Omarchy's PopupCard and
-// PopupMenuRow primitives.
+// PopupMenuRow primitives. Parent owns `open` state so closing never breaks
+// the reactive binding on reopen.
 Item {
     id: root
+
+    Theme { id: theme }
 
     required property Item anchorItem
     required property QtObject bar
@@ -20,9 +23,7 @@ Item {
     signal closed()
 
     function close() {
-        if (!root.open) return
-        root.open = false
-        root.closed()
+        if (root.open) root.closed()
     }
 
     readonly property real widestRowWidth: Math.max(
@@ -49,7 +50,7 @@ Item {
         Column {
             id: menuColumn
             width: parent.width
-            spacing: Commons.Style.spacing.xxs
+            spacing: theme.spacingXxs
 
             Ui.PopupMenuRow {
                 id: atlasRow
@@ -83,20 +84,20 @@ Item {
 
             Item {
                 width: parent.width
-                height: Commons.Style.spacing.sm
+                height: theme.spacingSm
                 Ui.PanelSeparator {
                     anchors.verticalCenter: parent.verticalCenter
                     width: parent.width
-                    foreground: Commons.Color.popups.text
+                    foreground: theme.ink
                 }
             }
 
             Ui.PanelSectionHeader {
                 width: parent.width
-                leftPadding: Commons.Style.spacing.controlPaddingX
-                bottomPadding: Commons.Style.spacing.xxs
+                leftPadding: theme.spacingControlPaddingX
+                bottomPadding: theme.spacingXxs
                 text: root.strings.t("bar.menu.readout", "READOUT")
-                foreground: Commons.Color.popups.text
+                foreground: theme.ink
             }
 
             Ui.PopupMenuRow {
@@ -141,11 +142,11 @@ Item {
 
             Item {
                 width: parent.width
-                height: Commons.Style.spacing.sm
+                height: theme.spacingSm
                 Ui.PanelSeparator {
                     anchors.verticalCenter: parent.verticalCenter
                     width: parent.width
-                    foreground: Commons.Color.popups.text
+                    foreground: theme.ink
                 }
             }
 

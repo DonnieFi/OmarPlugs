@@ -18,19 +18,44 @@ echo "==> [1/4] Static Qt 6.12 & Omarchy 4.6.1 compliance checks (${#QML_FILES[@
 FAIL=0
 
 for f in "${QML_FILES[@]}"; do
-    # 1a. Guarantee ZERO unqualified Color.* references across all .qml files
+    # Check Color qualification and Text.PlainText with one source scan.
     if ! python3 - "$f" <<'PY'
 import re, sys
+
 path = sys.argv[1]
-bad = []
 with open(path, encoding="utf-8") as fh:
-    for lineno, line in enumerate(fh, 1):
-        code = re.sub(r"//.*$", "", line)
-        for _ in re.finditer(r"(?<![A-Za-z0-9_.])Color\.", code):
-            bad.append((lineno, line.rstrip()))
+    src = fh.read()
+
+# Keep offsets stable while masking quoted text and comments for both checks.
+tokens = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/', re.S)
+cleaned = tokens.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), src)
+bad = []
+for lineno, line in enumerate(cleaned.splitlines(), 1):
+    if re.search(r"(?<![A-Za-z0-9_.])Color\.", line):
+        bad.append(lineno)
 if bad:
-    for lineno, text in bad:
-        print(f"ERROR: unqualified Color.* in {path}:{lineno}: {text}", file=sys.stderr)
+    for ln in bad:
+        print(f"ERROR: unqualified Color.* in {path}:{ln}", file=sys.stderr)
+    sys.exit(1)
+bad = []
+for m in re.finditer(r"\bText\s*\{", cleaned):
+    depth = 0
+    end = m.start()
+    for pos in range(m.start(), len(cleaned)):
+        if cleaned[pos] == "{":
+            depth += 1
+        elif cleaned[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                end = pos + 1
+                break
+    block = cleaned[m.start():end]
+    if not re.search(r"\btextFormat\s*:\s*Text\.PlainText\b", block):
+        bad.append(src[:m.start()].count("\n") + 1)
+
+if bad:
+    for ln in bad:
+        print(f"ERROR: Text item without textFormat: Text.PlainText in {path}:{ln}", file=sys.stderr)
     sys.exit(1)
 PY
     then
@@ -48,40 +73,18 @@ PY
         echo "ERROR: disallowed colors.toml parser or Animation.Infinite found in $f" >&2
         FAIL=1
     fi
-
-    # 1d. Guarantee every Text item sets textFormat: Text.PlainText
-    if ! python3 - "$f" <<'PY'
-import re, sys
-path = sys.argv[1]
-with open(path, encoding="utf-8") as fh:
-    text = fh.read()
-bad = []
-for m in re.finditer(r"\bText\s*\{", text):
-    depth = 0
-    end = m.start()
-    for i in range(m.start(), len(text)):
-        if text[i] == "{":
-            depth += 1
-        elif text[i] == "}":
-            depth -= 1
-            if depth == 0:
-                end = i + 1
-                break
-    block = text[m.start():end]
-    if "Text.PlainText" not in block:
-        lineno = text[:m.start()].count("\n") + 1
-        bad.append(lineno)
-if bad:
-    for ln in bad:
-        print(f"ERROR: Text item without textFormat: Text.PlainText in {path}:{ln}", file=sys.stderr)
-    sys.exit(1)
-PY
-    then
-        FAIL=1
-    fi
 done
 
-# 1e. Disallow symlinks inside plugin tree (Omarchy Marketplace requirement)
+# Verify manifest entryPoint exists and disallow symlinks inside plugin tree
+python3 - <<'PY'
+import json, pathlib, sys
+m = json.loads(pathlib.Path("manifest.json").read_text(encoding="utf-8"))
+ep = m.get("entryPoints", {}).get("barWidget", "")
+if not ep or not pathlib.Path(ep).is_file():
+    print(f"ERROR: manifest entryPoints.barWidget missing or not found: {ep!r}", file=sys.stderr)
+    sys.exit(1)
+PY
+
 if find . -maxdepth 4 -type l ! -path './.git/*' | grep -q .; then
     echo "ERROR: symlinks are not allowed inside the plugin repository" >&2
     FAIL=1
@@ -90,7 +93,7 @@ fi
 if [[ $FAIL -ne 0 ]]; then
     exit 1
 fi
-echo "    PASS: zero unqualified Color.*, zero bare qs imports, zero colors.toml parsers, zero infinite animations, zero symlinks."
+echo "    PASS: zero unqualified Color.*, zero bare qs imports, zero colors.toml parsers, zero infinite animations, 100% Text.PlainText, valid entryPoint, zero symlinks."
 
 echo "==> [2/4] Validating i18n JSON catalogs"
 python3 - <<'PY'
@@ -108,7 +111,7 @@ echo "==> [3/4] Running omarchy plugin validate ."
 omarchy plugin validate .
 echo "    PASS: omarchy plugin validate ."
 
-echo "==> [4/4] Running strict qmllint across all ${#QML_FILES[@]} QML files"
+echo "==> [4/4] Running single-pass strict qmllint across all ${#QML_FILES[@]} QML files"
 if [[ ! -d "$OMARCHY_SHELL_DIR" ]]; then
     echo "ERROR: Omarchy shell directory not found at $OMARCHY_SHELL_DIR" >&2
     exit 1
@@ -122,39 +125,5 @@ TMP_IMPORT="$(mktemp -d)"
 trap 'rm -rf "$TMP_IMPORT"' EXIT
 ln -s "$OMARCHY_SHELL_DIR" "$TMP_IMPORT/qs"
 
-# Pass 4a: Zero-warning strict lint across all checks except upstream Omarchy
-# QObject-typed nested singletons (Commons.Style.font/spacing/bar, Commons.Color.popups, BarWidget.bar).
-"$QMLLINT_BIN" \
-    -W 0 \
-    --missing-property disable \
-    -I "$TMP_IMPORT" \
-    -I "$REPO_ROOT" \
-    "${QML_FILES[@]}"
-
-# Pass 4b: Verify ZERO missing-property warnings exist on any of Lanarchy's own types.
-LINT_FULL="$("$QMLLINT_BIN" -I "$TMP_IMPORT" -I "$REPO_ROOT" "${QML_FILES[@]}" 2>&1 || true)"
-python3 - "$LINT_FULL" <<'PY'
-import re, sys
-lines = sys.argv[1].splitlines()
-allowed_tokens = ("Commons.Style.", "Commons.Color.", "root.bar")
-bad = []
-for idx, line in enumerate(lines):
-    m = re.match(r"^(Warning|Error): ([^:]+:\d+:\d+): (.*) \[([^\]]+)\]$", line.strip())
-    if not m:
-        continue
-    sev, loc, msg, cat = m.groups()
-    src = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
-    if sev == "Error":
-        bad.append((line, src))
-    elif cat == "missing-property" and any(tok in src for tok in allowed_tokens):
-        continue
-    else:
-        bad.append((line, src))
-
-if bad:
-    for line, src in bad:
-        print(f"FAIL: {line}\n      {src}", file=sys.stderr)
-    sys.exit(1)
-PY
-
-echo "    PASS: strict qmllint passed with 0 errors and 0 preventable warnings across all ${#QML_FILES[@]} QML files!"
+"$QMLLINT_BIN" -W 0 -I "$TMP_IMPORT" -I "$REPO_ROOT" "${QML_FILES[@]}"
+echo "    PASS: strict qmllint, zero warnings."

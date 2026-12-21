@@ -1,0 +1,257 @@
+// module Quickshell Quickshell
+pragma Singleton
+import QtQuick
+
+QtObject {
+    function env(k) {
+        return "";
+    }
+}
+
+// module Quickshell.Io FileView
+import QtQuick
+
+QtObject {
+    property string path
+    property bool preload
+    property bool watchChanges
+    property bool printErrors
+    signal loaded
+    signal loadFailed
+    signal fileChanged
+    function text() {
+        return "";
+    }
+    function reload() {
+    }
+}
+
+// module Quickshell.Io Process
+import QtQuick
+
+QtObject {
+    property var command
+    property var environment
+    property bool running
+    property var stdout
+    property var stderr
+    signal exited(int exitCode)
+}
+
+// module Quickshell.Io StdioCollector
+import QtQuick
+
+QtObject {
+    property bool waitForEnd
+    property string text
+    signal streamFinished
+}
+
+// module qs.Commons Color
+pragma Singleton
+import QtQuick
+
+QtObject {
+    property color foreground: "#ffffff"
+    property color accent: "#777777"
+    property color urgent: "#ff0000"
+    property color background: "#202020"
+    property QtObject popups: QtObject {
+        property color text: "#ffffff"
+        property color background: "#202020"
+    }
+}
+
+// module qs.Commons Style
+pragma Singleton
+import QtQuick
+
+QtObject {
+    property var bar: ({
+            sizeHorizontal: 28,
+            iconSlot: 18
+        })
+    property var font: ({
+            family: "sans-serif",
+            title: 16,
+            body: 14,
+            bodySmall: 12,
+            caption: 11,
+            subtitle: 15
+        })
+    property var spacing: ({
+            xxs: 1,
+            xs: 2,
+            sm: 4,
+            md: 6,
+            lg: 8,
+            xl: 12,
+            rowPaddingX: 8,
+            controlPaddingX: 8,
+            popupRowHeight: 24
+        })
+    property int cornerRadius: 4
+    property int normalBorderWidth: 1
+    property color hoverFill: "transparent"
+    property var easeOut: [0, 0, 1, 1, 1, 1]
+    function space(n) {
+        return n;
+    }
+    function duration(n) {
+        return 0;
+    }
+    function selectedFillFor(c) {
+        return Qt.rgba(c.r, c.g, c.b, 0.18);
+    }
+    function hoverFillFor(c) {
+        return Qt.rgba(c.r, c.g, c.b, 0.08);
+    }
+}
+
+// module qs.Commons Util
+pragma Singleton
+import QtQuick
+
+QtObject {
+    function alpha(c, a) {
+        return Qt.rgba(c.r, c.g, c.b, a);
+    }
+    property var argv
+    function execArgv(args) {
+        argv = args;
+    }
+}
+
+// module qs.Commons Border
+pragma Singleton
+import QtQuick
+
+QtObject {
+    function flat() {
+        return null;
+    }
+    function controlSpec() {
+        return null;
+    }
+}
+
+// module qs.Commons I18n
+pragma Singleton
+import QtQuick
+
+QtObject {
+    property bool rightToLeft: false
+    function formatNumber(n) {
+        return String(n);
+    }
+    function t(k) {
+        return k;
+    }
+}
+
+// module qs.Commons Translations
+import QtQuick
+
+QtObject {
+    function t(k, f) {
+        return f || k;
+    }
+    function tn(k, n, f) {
+        return f || k;
+    }
+}
+
+// module qs.Ui KeyboardPanel
+import QtQuick
+
+Item {
+    property Item anchorItem
+    property var owner
+    property var bar
+    property bool open
+    property real contentWidth
+    property real contentHeight
+    property real padding: 10
+    function fittedContentWidth(w) {
+        return Math.min(490, w);
+    }
+    function fittedContentHeight(h) {
+        return Math.min(600, h + 32);
+    }
+    property Item focusTarget
+    property Component content
+    readonly property Item loadedContent: loader.item
+    readonly property real loadedContentHeight: loader.item ? loader.item.implicitHeight : 0
+    Loader {
+        id: loader
+        focus: true
+        width: parent.contentWidth - 32
+        height: parent.contentHeight - 32
+        sourceComponent: parent.content
+    }
+}
+
+// module qs.Ui PopupCard
+import QtQuick
+
+Item {
+    property Item anchorItem
+    property var owner
+    property var bar
+    property bool open
+    property real contentWidth
+    property real contentHeight
+    property real padding: 10
+    function fittedContentWidth(w) {
+        return Math.min(490, w);
+    }
+    function fittedContentHeight(h) {
+        return Math.min(600, h + 32);
+    }
+}
+
+// module qs.Ui BorderSurface
+import QtQuick
+
+Rectangle {
+    property var borderSpec
+    property real padding
+    property real contentTopInset: padding
+    property real contentBottomInset: padding
+    property real contentRightInset: padding
+    property real contentLeftInset: padding
+}
+
+// module qs.Ui Button
+import QtQuick
+
+Item {
+    property string text
+    property string iconText
+    property string tooltipText
+    property bool selected
+    property bool hasCursor
+    property bool bordered
+    property color foreground
+    property color background
+    property color accent
+    property string fontFamily
+    property real fontSize
+    signal clicked
+    signal hovered(bool h)
+    implicitWidth: text.length * 7 + 24
+    implicitHeight: 25
+}
+
+// module qs.Ui PanelActionButton
+import QtQuick
+
+Item {
+    property string iconText
+    property string tooltipText
+    property color foreground
+    property string fontFamily
+    signal clicked
+    implicitWidth: 25
+    implicitHeight: 25
+}

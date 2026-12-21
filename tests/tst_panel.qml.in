@@ -1,0 +1,173 @@
+import QtQuick
+import QtTest
+import qs.Ui as Ui
+import qs.Commons as Commons
+import "plugin" as Plugin
+import "plugin/ui" as Kit
+import "plugin/model" as Model
+
+Item {
+    id: host
+    width: 500
+    height: 600
+    property bool menuOpen: false
+    property int refreshes: 0
+    property int closes: 0
+    readonly property string demo: "FIXTURE"
+    Model.SnapshotStore {
+        id: store
+    }
+    Model.NavigationState {
+        id: nav
+        onClosePanelRequested: host.closes++
+    }
+    Model.CollectorBridge {
+        id: bridge
+        pluginDir: "/fake"
+        stateDir: ""
+        onRefreshRequested: host.refreshes++
+    }
+    Commons.Translations {
+        id: catalog
+    }
+    Ui.PluginBarApi {
+        id: api
+        moduleName: "test"
+        pluginId: "test"
+        fontFamily: "sans-serif"
+    }
+    Plugin.LanarchyPanel {
+        id: panel
+        open: true
+        anchorItem: host
+        bar: api
+        hostWidget: host
+        navigation: nav
+        store: store
+        strings: catalog
+        bridge: bridge
+    }
+    Kit.LanarchyMenu {
+        id: menu
+        open: host.menuOpen
+        anchorItem: host
+        bar: api
+        strings: catalog
+        onClosed: host.menuOpen = false
+    }
+    Kit.LanarchyReadout {
+        id: readout
+        vertical: true
+        barSize: 28
+        summary: ({
+                hostCount: 12345
+            })
+    }
+    Kit.Theme {
+        id: theme
+    }
+    TestCase {
+        name: "Panel"
+        when: windowShown
+        function test_daemon() {
+            const proc = bridge._daemonProc;
+            const retry = bridge._restartTimer;
+            bridge.requestRefresh();
+            for (let i = 0; i < 5; i++) {
+                compare(proc.command[1], "/fake/daemon.py");
+                proc.running = false;
+                proc.exited(1);
+                compare(bridge._restartAttempts, i + 1);
+                compare(retry.interval, 1500 * Math.pow(2, i));
+                verify(retry.running);
+                bridge.requestRefresh();
+                verify(!proc.running);
+                retry.stop();
+                retry.triggered();
+                verify(proc.running);
+            }
+            proc.running = false;
+            proc.exited(1);
+            verify(bridge.daemonFailed);
+            verify(!retry.running);
+            bridge.requestRefresh();
+            compare(bridge._restartAttempts, 5);
+            verify(bridge._healthyTimer.running);
+            bridge._healthyTimer.triggered();
+            compare(bridge._restartAttempts, 0);
+            host.refreshes = 0;
+        }
+        function test_keys() {
+            verify(store.applyRaw(demo, true));
+            compare(store.summary.hostCount, 13);
+            verify(!store._freshnessTimer.running);
+            store.active = true;
+            verify(store._freshnessTimer.running);
+            store.active = false;
+            verify(!store._freshnessTimer.running);
+            compare(store.historyFor(store.gateway.id).rtt.length, 24);
+            verify(!store.applyRaw('{"as_of":"today","machines":[]}', false));
+            compare(store.summary.hostCount, 13);
+            verify(!readout.showText);
+            compare(theme.ink.toString(), "#ffffff");
+            verify(theme.secondary.r > 0.6);
+            for (let i = 0; i < 2; i++) {
+                host.menuOpen = true;
+                verify(menu.open);
+                menu.close();
+                verify(!host.menuOpen);
+            }
+            wait(50);
+            keyClick(Qt.Key_Slash);
+            tryCompare(nav, "filterFocused", true, 500);
+            compare(nav.activeView, "ledger");
+            keyClick(Qt.Key_A);
+            compare(nav.filterText, "a");
+            keyClick(Qt.Key_Escape);
+            compare(nav.filterText, "");
+            keyClick(Qt.Key_Escape);
+            compare(nav.filterFocused, false);
+            keyClick(Qt.Key_1);
+            compare(nav.activeView, "atlas");
+            keyClick(Qt.Key_3);
+            keyClick(Qt.Key_Slash);
+            tryCompare(nav, "filterFocused", true, 500);
+            compare(nav.activeView, "ledger");
+            keyClick(Qt.Key_Escape);
+            keyClick(Qt.Key_1);
+            compare(nav.activeView, "atlas");
+            keyClick("?");
+            verify(nav.helpOpen);
+            keyClick(Qt.Key_R);
+            compare(host.refreshes, 0);
+            keyClick(Qt.Key_3);
+            compare(nav.activeView, "atlas");
+            keyClick(Qt.Key_Escape);
+            verify(!nav.helpOpen);
+            panel.requestConfirm("Test", "OK", null);
+            keyClick(Qt.Key_Escape);
+            verify(!nav.confirmOpen);
+            keyClick(Qt.Key_3);
+            compare(nav.activeView, "sources");
+            panel.requestConfirm("Test", "OK", null);
+            keyClick(Qt.Key_Right);
+            keyClick(Qt.Key_Return);
+            verify(!nav.confirmOpen);
+            keyClick(Qt.Key_2);
+            compare(nav.activeView, "ledger");
+            keyClick(Qt.Key_J);
+            verify(nav.selectedId !== "");
+            keyClick(Qt.Key_Return);
+            verify(nav.inspectorOpen);
+            keyClick(Qt.Key_Escape);
+            verify(!nav.inspectorOpen);
+            keyClick(Qt.Key_Escape);
+            compare(host.closes, 1);
+            keyClick(Qt.Key_R);
+            compare(host.refreshes, 1);
+            compare(bridge._daemonProc.command[1], "/fake/daemon.py");
+            verify(bridge.openHttps("HTTPS://user:pass@host/path?q=@"));
+            compare(Commons.Util.argv[1], "HTTPS://host/path?q=@");
+        }
+    }
+}

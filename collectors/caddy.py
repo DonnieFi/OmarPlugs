@@ -53,6 +53,7 @@ MAX_SUBROUTE_DEPTH = 32
 MAX_CNAME_DEPTH = 8
 
 _PLACEHOLDER_RE = re.compile(r"\{[^{}]+\}")
+_SUPPORTED_CADDY_MATCHER_KEYS = frozenset({"host", "path", "path_regexp"})
 _CADDY_VERSION_RE = re.compile(r"\bcaddy(?:/|\s+v?)(\d+)\.(\d+)\.(\d+)", re.I)
 _SAFE_SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9._-]+(?:@[A-Za-z0-9._:-]+)?$")
 _SAFE_REMOTE_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
@@ -155,6 +156,14 @@ def parse_upstream_dial(dial: str, *, default_scheme: str | None = None) -> Prox
     raw = sanitize_plain_text(dial)
     if not raw:
         return ProxyUpstream(dial="", host=None, port=None, scheme=default_scheme)
+    if is_placeholder_value(raw):
+        scheme = default_scheme
+        if "://" in raw:
+            try:
+                scheme = urlparse(raw).scheme.lower() or default_scheme
+            except ValueError:
+                scheme = default_scheme
+        return ProxyUpstream(dial=raw, host=None, port=None, scheme=scheme)
 
     lower = raw.lower()
     if lower.startswith("unix/") or lower.startswith("unix:"):
@@ -373,11 +382,22 @@ def extract_caddy_routes(
             for mset in matcher_sets:
                 m_paths = _normalize_matcher_paths(mset)
                 eff_paths = m_paths if m_paths else inherited_paths
+                mset_reasons: list[str] = []
+                if inherited_unresolved:
+                    mset_reasons.append(inherited_unresolved)
+                for key in sorted(mset.keys()):
+                    if key == "not":
+                        mset_reasons.append("negated_matcher: not")
+                    elif key not in _SUPPORTED_CADDY_MATCHER_KEYS:
+                        mset_reasons.append(f"unsupported_matcher: {key}")
+                mset_unres = "; ".join(mset_reasons) if mset_reasons else None
 
                 if "host" in mset:
                     inner_hosts, placeholders = _normalize_matcher_hosts(mset.get("host"))
                     if placeholders and not inner_hosts:
-                        unres = f"placeholder_host: {', '.join(placeholders)}"
+                        unres = "; ".join(
+                            part for part in (mset_unres, f"placeholder_host: {', '.join(placeholders)}") if part
+                        )
                         branch_contexts.append(((), eff_paths, unres))
                         continue
                     if not inner_hosts:
@@ -386,12 +406,14 @@ def extract_caddy_routes(
                     if not narrowed:
                         # Inner host matcher incompatible with outer wildcard/host context.
                         continue
-                    unres = inherited_unresolved
-                    if placeholders and not unres:
-                        unres = f"placeholder_host: {', '.join(placeholders)}"
+                    unres = mset_unres
+                    if placeholders:
+                        unres = "; ".join(
+                            part for part in (unres, f"placeholder_host: {', '.join(placeholders)}") if part
+                        )
                     branch_contexts.append((narrowed, eff_paths, unres))
                 else:
-                    branch_contexts.append((inherited_hosts, eff_paths, inherited_unresolved))
+                    branch_contexts.append((inherited_hosts, eff_paths, mset_unres))
 
             if not branch_contexts:
                 continue
@@ -488,22 +510,31 @@ def extract_caddy_routes(
 # ---------------------------------------------------------------------------
 
 
-def _record_fields(rec: Any) -> tuple[str | None, str, str, bool]:
+def _record_fields(rec: Any) -> tuple[str | None, str, str, bool, str]:
     if isinstance(rec, DnsRecordObservation):
-        return normalize_fqdn(rec.owner), rec.record_type.upper(), rec.value, bool(rec.enabled)
+        return (
+            normalize_fqdn(rec.owner),
+            rec.record_type.upper(),
+            rec.value,
+            bool(rec.enabled),
+            sanitize_plain_text(getattr(rec, "scope", "lan")) or "lan",
+        )
     if isinstance(rec, dict):
         return (
             normalize_fqdn(rec.get("owner")),
             str(rec.get("type") or rec.get("record_type") or "").upper(),
             sanitize_plain_text(rec.get("value")),
             bool(rec.get("enabled", True)),
+            sanitize_plain_text(rec.get("scope") or "lan") or "lan",
         )
-    return None, "", "", False
+    return None, "", "", False, "lan"
 
 
 def resolve_dns_name_to_ips(
     fqdn: str,
     records: Sequence[DnsRecordObservation | dict[str, Any]],
+    *,
+    scope: str | None = "lan",
 ) -> list[str]:
     """Resolve a local hostname through canonical DNS records (exact -> CNAME -> RFC 4592 wildcard)."""
     start = normalize_fqdn(fqdn)
@@ -516,7 +547,9 @@ def resolve_dns_name_to_ips(
     wildcard_cnames: list[tuple[str, str]] = []
 
     for rec in records:
-        owner, rtype, val, enabled = _record_fields(rec)
+        owner, rtype, val, enabled, rec_scope = _record_fields(rec)
+        if scope is not None and rec_scope != scope:
+            continue
         if not enabled or not owner or not val:
             continue
         if rtype in ("A", "AAAA"):
@@ -567,13 +600,17 @@ def resolve_dns_name_to_ips(
 def route_covered_by_dns(
     host_pattern: str,
     records: Sequence[DnsRecordObservation | dict[str, Any]],
+    *,
+    scope: str | None = "lan",
 ) -> bool:
     """True when an enabled DNS record covers ``host_pattern`` directly or via single-label wildcard."""
     norm = normalize_fqdn(host_pattern)
     if not norm:
         return False
     for rec in records:
-        owner, rtype, _val, enabled = _record_fields(rec)
+        owner, rtype, _val, enabled, rec_scope = _record_fields(rec)
+        if scope is not None and rec_scope != scope:
+            continue
         if not enabled or not owner or rtype not in ("A", "AAAA", "CNAME"):
             continue
         if owner == norm:
@@ -730,7 +767,7 @@ def attach_routes_to_hosts(
                 }
             )
 
-            if bid:
+            if bid and not route.unresolved:
                 svc_list = services_by_host.setdefault(bid, [])
                 for pattern in route.host_patterns:
                     if pattern.startswith("*."):
@@ -1140,7 +1177,27 @@ class CaddyProxyProvider(ProxyProvider):
             except Exception as exc:
                 error = _safe_caddy_error(exc)
         elif mode == "ssh":
-            available = True
+            ssh_host = target.split("/", 1)[0]
+            args = [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                f"ConnectTimeout={max(1, int(self._timeout_s))}",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "--",
+                ssh_host,
+                "true",
+            ]
+            try:
+                rc, _out, _err = self._runner(args, self._timeout_s + 2.0)
+                available = rc == 0
+                if not available:
+                    error = "ssh_probe_failed"
+            except Exception as exc:
+                available = False
+                error = _safe_caddy_error(exc)
         return {
             "sourceId": self.source_id,
             "providerKind": self.provider_kind,

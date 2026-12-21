@@ -26,6 +26,7 @@ from collectors.caddy import (
     build_no_redirect_opener,
     build_verified_opener,
     is_loopback_host,
+    is_placeholder_value,
     parse_upstream_dial,
     read_limited_bytes,
 )
@@ -49,6 +50,8 @@ DEFAULT_NPM_URL = "http://127.0.0.1:81"
 
 
 def _is_enabled(val: Any) -> bool:
+    if val is None:
+        return True
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float)):
@@ -120,16 +123,26 @@ def extract_npm_routes(
                 if fqdn and fqdn not in domains:
                     domains.append(fqdn)
 
-        upstream = _build_npm_upstream(
-            row.get("forward_scheme"),
-            row.get("forward_host"),
-            row.get("forward_port"),
-        )
+        placeholder_hosts: list[str] = []
+        raw_fwd_host = row.get("forward_host")
+        if is_placeholder_value(raw_fwd_host):
+            placeholder_hosts.append(sanitize_plain_text(raw_fwd_host) or str(raw_fwd_host))
+            upstream = None
+        else:
+            upstream = _build_npm_upstream(
+                row.get("forward_scheme"),
+                raw_fwd_host,
+                row.get("forward_port"),
+            )
         upstreams = (upstream,) if upstream is not None else ()
         reasons: list[str] = []
         if not enabled:
             reasons.append("disabled")
-        if not upstreams:
+        if not domains:
+            reasons.append("missing_domains")
+        if placeholder_hosts:
+            reasons.append(f"placeholder_upstream: {', '.join(placeholder_hosts)}")
+        elif not upstreams:
             reasons.append("missing_forward_host")
         unresolved = "; ".join(reasons) if reasons else None
 
@@ -154,12 +167,25 @@ def extract_npm_routes(
                 if not isinstance(loc, dict):
                     continue
                 loc_path = sanitize_plain_text(loc.get("path"))
-                loc_up = _build_npm_upstream(
-                    loc.get("forward_scheme") or row.get("forward_scheme"),
-                    loc.get("forward_host"),
-                    loc.get("forward_port"),
-                )
-                if not loc_path or loc_up is None:
+                loc_reasons: list[str] = []
+                if not enabled:
+                    loc_reasons.append("disabled")
+                if not domains:
+                    loc_reasons.append("missing_domains")
+                raw_loc_host = loc.get("forward_host")
+                loc_placeholder = is_placeholder_value(raw_loc_host)
+                if loc_placeholder:
+                    loc_reasons.append(
+                        f"placeholder_upstream: {sanitize_plain_text(raw_loc_host) or str(raw_loc_host)}"
+                    )
+                    loc_up = None
+                else:
+                    loc_up = _build_npm_upstream(
+                        loc.get("forward_scheme") or row.get("forward_scheme"),
+                        raw_loc_host,
+                        loc.get("forward_port"),
+                    )
+                if not loc_path or (loc_up is None and not loc_placeholder):
                     continue
                 routes.append(
                     ProxyRouteObservation(
@@ -168,9 +194,9 @@ def extract_npm_routes(
                         observed_at=ts,
                         host_patterns=tuple(domains),
                         path_patterns=(loc_path,),
-                        upstreams=(loc_up,),
+                        upstreams=(loc_up,) if loc_up is not None else (),
                         proxy_host_ip=proxy_host_ip,
-                        unresolved="disabled" if not enabled else None,
+                        unresolved="; ".join(loc_reasons) if loc_reasons else None,
                         provenance="configured",
                     )
                 )
@@ -453,22 +479,38 @@ def extract_static_routes(
         )
 
         upstreams: list[ProxyUpstream] = []
+        placeholder_dials: list[str] = []
+        has_dynamic = bool(entry.get("dynamic_upstreams") or entry.get("dynamicUpstreams"))
+
+        def _add_dial(raw_dial: str, default_scheme: str | None = None) -> None:
+            if is_placeholder_value(raw_dial):
+                clean = sanitize_plain_text(raw_dial) or raw_dial
+                if clean not in placeholder_dials:
+                    placeholder_dials.append(clean)
+                return
+            up = parse_upstream_dial(raw_dial, default_scheme=default_scheme)
+            if up.dial:
+                upstreams.append(up)
+
         raw_ups = entry.get("upstreams")
         if isinstance(raw_ups, list):
             for item in raw_ups:
                 if isinstance(item, str):
-                    up = parse_upstream_dial(item)
-                    if up.dial:
-                        upstreams.append(up)
+                    _add_dial(item)
                 elif isinstance(item, dict):
                     if item.get("dial"):
-                        up = parse_upstream_dial(
+                        _add_dial(
                             str(item["dial"]),
                             default_scheme=sanitize_plain_text(item.get("scheme")) or None,
                         )
-                        upstreams.append(up)
                     else:
-                        up = _build_npm_upstream(item.get("scheme"), item.get("host"), item.get("port"))
+                        raw_host = item.get("host")
+                        if is_placeholder_value(raw_host):
+                            clean = sanitize_plain_text(raw_host) or str(raw_host)
+                            if clean not in placeholder_dials:
+                                placeholder_dials.append(clean)
+                            continue
+                        up = _build_npm_upstream(item.get("scheme"), raw_host, item.get("port"))
                         if up is not None:
                             upstreams.append(up)
         else:
@@ -476,9 +518,7 @@ def extract_static_routes(
                 val = entry.get(shorthand)
                 if val:
                     for item in _as_str_list(val):
-                        up = parse_upstream_dial(item)
-                        if up.dial:
-                            upstreams.append(up)
+                        _add_dial(item)
                     break
 
         proxy_ip = sanitize_plain_text(entry.get("proxyHostIp")) or top_proxy_ip
@@ -499,7 +539,11 @@ def extract_static_routes(
         reasons: list[str] = []
         if not enabled:
             reasons.append("disabled")
-        if not upstreams:
+        if has_dynamic:
+            reasons.append("dynamic_upstreams")
+        if placeholder_dials:
+            reasons.append(f"placeholder_upstream: {', '.join(placeholder_dials)}")
+        if not upstreams and not has_dynamic and not placeholder_dials:
             reasons.append("no_upstreams")
         unresolved = "; ".join(reasons) if reasons else None
 

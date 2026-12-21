@@ -18,6 +18,7 @@ from collectors.caddy import (
     extract_caddy_routes,
     match_host_pattern,
     parse_upstream_dial,
+    resolve_dns_name_to_ips,
     route_covered_by_dns,
 )
 from collectors.npm import (
@@ -280,6 +281,114 @@ class TestCaddyWildcardsAndRoutes(unittest.TestCase):
         # RFC 4592 wildcard DNS coverage
         self.assertTrue(route_covered_by_dns("immich.lan", records))
         self.assertFalse(route_covered_by_dns("a.b.lan", records))
+
+
+    def test_caddy_matcher_not_unsupported_skips_unresolved_services(self) -> None:
+        cfg = {
+            "apps": {
+                "http": {
+                    "servers": {
+                        "srv0": {
+                            "routes": [
+                                {
+                                    "match": [{"not": [{"host": ["blocked.lan"]}]}],
+                                    "handle": [
+                                        {"handler": "reverse_proxy", "upstreams": [{"dial": "192.168.1.30:8080"}]}
+                                    ],
+                                },
+                                {
+                                    "match": [{"host": ["app.lan"], "method": ["GET"]}],
+                                    "handle": [
+                                        {"handler": "reverse_proxy", "upstreams": [{"dial": "192.168.1.30:8080"}]}
+                                    ],
+                                },
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+        routes = extract_caddy_routes(cfg)
+        self.assertEqual(len(routes), 2)
+        self.assertTrue(all(r.unresolved for r in routes))
+        joined = " ".join(r.unresolved or "" for r in routes)
+        self.assertIn("negated_matcher: not", joined)
+        self.assertIn("unsupported_matcher: method", joined)
+
+        hosts = [
+            {"id": "host:app", "displayName": "app", "primaryIp": "192.168.1.30", "dnsNames": ["app.lan"]},
+        ]
+        attached = attach_routes_to_hosts(routes, hosts)
+        self.assertNotIn("host:app", attached["servicesByHostId"])
+        self.assertEqual(attached["unresolvedBackends"], [])
+
+        # Placeholder-host route with concrete upstream must not materialize services
+        placeholder_route = extract_caddy_routes(
+            {
+                "apps": {
+                    "http": {
+                        "servers": {
+                            "srv0": {
+                                "routes": [
+                                    {
+                                        "match": [{"host": ["{env.DOMAIN}"]}],
+                                        "handle": [
+                                            {"handler": "reverse_proxy", "upstreams": [{"dial": "192.168.1.30:8080"}]}
+                                        ],
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        )
+        attached_ph = attach_routes_to_hosts(placeholder_route, hosts)
+        self.assertEqual(attached_ph["servicesByHostId"], {})
+
+    def test_caddy_placeholder_url_and_dns_scope_filtering(self) -> None:
+        u = parse_upstream_dial("http://{env.HOST}:8080")
+        self.assertIsNone(u.host)
+        self.assertIn("{env.HOST}", u.dial)
+        u2 = parse_upstream_dial("https://grafana.lan:3000")
+        self.assertEqual(u2.host, "grafana.lan")
+
+        ts = "2026-12-21T10:00:00Z"
+        overlay_records = [
+            DnsRecord(owner="git.lan", record_type="A", value="192.168.1.50", source_id="ts", observed_at=ts, scope="overlay"),
+            {"owner": "docs.lan", "type": "A", "value": "192.168.1.51", "scope": "overlay"},
+        ]
+        lan_records = [
+            DnsRecord(owner="git.lan", record_type="A", value="192.168.1.50", source_id="lan", observed_at=ts, scope="lan"),
+        ]
+        self.assertEqual(resolve_dns_name_to_ips("git.lan", overlay_records), [])
+        self.assertFalse(route_covered_by_dns("git.lan", overlay_records))
+        self.assertFalse(route_covered_by_dns("docs.lan", overlay_records))
+        self.assertEqual(resolve_dns_name_to_ips("git.lan", overlay_records, scope="overlay"), ["192.168.1.50"])
+        self.assertTrue(route_covered_by_dns("docs.lan", overlay_records, scope="overlay"))
+        self.assertEqual(resolve_dns_name_to_ips("git.lan", lan_records), ["192.168.1.50"])
+        self.assertTrue(route_covered_by_dns("git.lan", lan_records))
+
+    def test_caddy_honest_ssh_probe(self) -> None:
+        seen: list[list[str]] = []
+
+        def failing_runner(args: list[str], _timeout: float):
+            seen.append(args)
+            return 1, "", "ssh: permission denied"
+
+        prov_bad = CaddyProxyProvider(endpoint="ssh://red@caddy.lan", runner=failing_runner)
+        probe_bad = prov_bad.probe()
+        self.assertFalse(probe_bad["available"])
+        self.assertEqual(probe_bad["error"], "ssh_probe_failed")
+        self.assertEqual(seen[0][0], "ssh")
+        self.assertEqual(seen[0][-1], "true")
+        self.assertIn("BatchMode=yes", seen[0])
+
+        prov_ok = CaddyProxyProvider(
+            endpoint="ssh://red@caddy.lan",
+            runner=lambda _args, _timeout: (0, "", ""),
+        )
+        self.assertTrue(prov_ok.probe()["available"])
 
 
 class TestCaddyTransports(unittest.TestCase):
@@ -721,6 +830,46 @@ class TestTraefikNpmAndStaticProviders(unittest.TestCase):
         self.assertEqual(snap["summary"]["routesTotal"], 1)
         ha_host = next(h for h in snap["hosts"] if h["primaryIp"] == "192.168.1.178")
         self.assertTrue(any(s["name"] == "ha.lan" and s["serviceType"] == "proxy_vhost" for s in ha_host["services"]))
+
+    def test_static_proxy_placeholder_dynamic_and_npm_missing_domains(self) -> None:
+        routes = extract_static_routes(
+            {
+                "routes": [
+                    {"hosts": ["ph.lan"], "target": "http://{env.HOST}:8080"},
+                    {"hosts": ["dyn.lan"], "dynamic_upstreams": {"source": "x"}},
+                    {"hosts": ["ph2.lan"], "upstreams": [{"host": "{http.vars.backend}", "port": 9000}]},
+                ]
+            }
+        )
+        by_hosts = {r.host_patterns: r for r in routes}
+        self.assertIn("placeholder_upstream", by_hosts[("ph.lan",)].unresolved or "")
+        self.assertEqual(by_hosts[("ph.lan",)].upstreams, ())
+        self.assertIn("dynamic_upstreams", by_hosts[("dyn.lan",)].unresolved or "")
+        self.assertEqual(by_hosts[("dyn.lan",)].upstreams, ())
+        self.assertIn("placeholder_upstream", by_hosts[("ph2.lan",)].unresolved or "")
+
+        npm_routes, stats = extract_npm_routes(
+            [
+                {
+                    "id": 7,
+                    "domain_names": [],
+                    "forward_scheme": "http",
+                    "forward_host": "192.168.1.20",
+                    "forward_port": 8080,
+                },
+                {
+                    "id": 8,
+                    "domain_names": ["ph.lan"],
+                    "forward_scheme": "http",
+                    "forward_host": "{env.HOST}",
+                    "forward_port": 8080,
+                },
+            ]
+        )
+        self.assertEqual(stats["disabledSkipped"], 0)
+        by_id = {r.route_id: r for r in npm_routes}
+        self.assertIn("missing_domains", by_id["route:npm:7"].unresolved or "")
+        self.assertIn("placeholder_upstream", by_id["route:npm:8"].unresolved or "")
 
     def test_proxy_providers_zero_write_methods_and_no_http_mutations(self) -> None:
         for cls in (CaddyProxyProvider, TraefikProxyProvider, NpmProxyProvider, StaticProxyProvider):

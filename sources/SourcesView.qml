@@ -5,11 +5,15 @@ import qs.Ui as Ui
 import "../ui" as LanarchyUi
 import "../model" as LanarchyModel
 import "../model/Format.js" as Format
+import "SourcesModel.js" as SourcesModel
 
-// Phase 5 live shell for Destination 3 (Sources):
-// Displays live connector coverage, capability tags, freshness, and resolver
-// status from SnapshotStore with full keyboard cursor navigation and
-// non-colliding responsive rows.
+// Destination 3 (Sources): complete read-only connector health view.
+// Pluggable connectors are shown as calm tectonic rows with semantic status
+// marks, read-only capability summaries, honest counts, freshness, latency,
+// safe error codes, and inline expandable detail/setup hints. A quiet
+// first-minute onboarding card appears when only passive local discovery is
+// active; the setup sheet is a read-only CLI/0600 reference with zero secret
+// input fields.
 Item {
     id: root
 
@@ -18,28 +22,48 @@ Item {
     required property LanarchyModel.CollectorBridge bridge
     required property Commons.Translations strings
     property string fontFamily: theme.fontFamily
+    property bool setupGuideOpen: false
 
     LanarchyUi.Theme { id: theme }
 
     readonly property var sources: Array.isArray(root.store.coverageList) ? root.store.coverageList : []
     readonly property var resolvers: Array.isArray(root.store.resolvers) ? root.store.resolvers : []
+    readonly property var sourceRows: SourcesModel.buildSourceRows(
+        root.sources,
+        root.store.hosts,
+        root.store.records,
+        root.store.routes,
+        root.store.externalEndpoints,
+        root.resolvers
+    )
+    readonly property bool showOnboarding: root.store.loaded && SourcesModel.shouldShowOnboarding(root.sources)
 
     readonly property var selectableIds: {
         const list = []
-        for (let i = 0; i < sources.length; i++) {
-            list.push({ id: String(sources[i].id || ""), kind: "source" })
+        for (let i = 0; i < root.sourceRows.length; i++) {
+            list.push({ id: String(root.sourceRows[i].id || ""), kind: "source" })
         }
-        for (let j = 0; j < resolvers.length; j++) {
-            list.push({ id: String(resolvers[j].id || ""), kind: "resolver" })
+        for (let j = 0; j < root.resolvers.length; j++) {
+            list.push({ id: String(root.resolvers[j].id || ""), kind: "resolver" })
         }
         return list
+    }
+
+    function selectSource(id) {
+        const sid = String(id || "")
+        if (root.navigation.selectedKind === "source" && root.navigation.selectedId === sid) {
+            root.navigation.inspectorOpen = !root.navigation.inspectorOpen
+            return
+        }
+        root.navigation.select(sid, "source", true)
     }
 
     function stepSelection(delta) {
         if (root.selectableIds.length === 0) return
         let idx = -1
         for (let i = 0; i < root.selectableIds.length; i++) {
-            if (root.selectableIds[i].id === root.navigation.selectedId) {
+            if (root.selectableIds[i].id === root.navigation.selectedId
+                    && root.selectableIds[i].kind === root.navigation.selectedKind) {
                 idx = i
                 break
             }
@@ -47,9 +71,11 @@ Item {
         const next = idx < 0 ? 0 : Math.max(0, Math.min(root.selectableIds.length - 1, idx + delta))
         const target = root.selectableIds[next]
         root.navigation.select(target.id, target.kind, false)
-        const item = next < root.sources.length ? sourceRows.itemAt(next) : resolverRows.itemAt(next - root.sources.length)
+        const item = next < root.sourceRows.length
+            ? sourceRowsRepeater.itemAt(next)
+            : resolverRows.itemAt(next - root.sourceRows.length)
         if (!item) return
-        const top = item.mapToItem(sourcesCol, 0, 0).y
+        const top = item.mapToItem(contentColumn, 0, 0).y
         if (top < scroll.contentY) scroll.contentY = top
         else if (top + item.height > scroll.contentY + scroll.height)
             scroll.contentY = Math.max(0, top + item.height - scroll.height)
@@ -57,7 +83,15 @@ Item {
 
     function activateSelection() {
         if (root.selectableIds.length === 0) return
-        if (!root.selectableIds.some(function(row) { return row.id === root.navigation.selectedId })) {
+        let found = false
+        for (let i = 0; i < root.selectableIds.length; i++) {
+            if (root.selectableIds[i].id === root.navigation.selectedId
+                    && root.selectableIds[i].kind === root.navigation.selectedKind) {
+                found = true
+                break
+            }
+        }
+        if (!found) {
             const first = root.selectableIds[0]
             root.navigation.select(first.id, first.kind, true)
             return
@@ -69,193 +103,117 @@ Item {
         }
     }
 
-    function statusMarkForSource(rawStatus) {
-        const s = String(rawStatus || "").toLowerCase()
-        if (s === "ok") return "reachable"
-        if (s === "partial" || s === "stale" || s === "rate_limited") return "degraded"
-        if (s === "unreachable" || s === "auth_failed") return "down"
-        return "observed"
-    }
-
-    function statusLabelForSource(rawStatus) {
-        const s = String(rawStatus || "ok").toLowerCase()
-        return root.strings.t("sources.status." + s, s)
-    }
-
-    implicitHeight: root.sources.length > 0 || root.resolvers.length > 0
-        ? Commons.Style.space(420)
-        : emptySources.implicitHeight
+    implicitHeight: root.store.loaded
+        ? Commons.Style.space(460)
+        : Math.max(loadingState.implicitHeight, Commons.Style.space(220))
 
     LanarchyUi.EmptyState {
-        id: emptySources
-        visible: root.sources.length === 0 && root.resolvers.length === 0
+        id: loadingState
+        visible: root.store.loading && !root.store.loaded
         anchors.centerIn: parent
         width: parent.width
-        title: root.strings.t("sources.emptyTitle", "No source coverage reported yet")
-        detail: root.strings.t("sources.emptyDetail", "Lanarchy discovers local interfaces, default routes, and neighbours automatically without credentials.")
-        actionLabel: root.strings.t("action.refresh", "Refresh now")
+        title: root.strings.t("sources.loadingTitle", "Listening to your local network")
+        detail: root.strings.t("sources.loadingDetail", "Local interfaces, routes, neighbours, and mDNS will appear after the first collector pass.")
         foreground: theme.ink
         secondary: theme.secondary
         accent: theme.accent
         fontFamily: root.fontFamily
-        onActionTriggered: root.bridge.requestRefresh()
     }
 
     Flickable {
         id: scroll
-        visible: !emptySources.visible
+        visible: root.store.loaded
         anchors.fill: parent
         contentWidth: width
-        contentHeight: sourcesCol.implicitHeight
+        contentHeight: contentColumn.implicitHeight
         clip: true
         boundsBehavior: Flickable.StopAtBounds
 
         Column {
-            id: sourcesCol
+            id: contentColumn
             width: parent.width
-            spacing: Commons.Style.space(20)
+            spacing: Commons.Style.space(18)
+
+            OnboardingCard {
+                id: onboardingCard
+                objectName: "sourcesOnboardingCard"
+                visible: root.showOnboarding
+                width: parent.width
+                strings: root.strings
+                fontFamily: root.fontFamily
+                onSetupGuideRequested: root.setupGuideOpen = true
+            }
+
+            LanarchyUi.EmptyState {
+                id: emptySources
+                visible: root.sourceRows.length === 0 && root.resolvers.length === 0
+                width: parent.width
+                title: root.strings.t("sources.emptyTitle", "No source coverage reported yet")
+                detail: root.strings.t("sources.emptyDetail", "Lanarchy discovers local interfaces, default routes, and neighbours automatically without credentials.")
+                actionLabel: root.strings.t("action.refresh", "Refresh now")
+                foreground: theme.ink
+                secondary: theme.secondary
+                accent: theme.accent
+                fontFamily: root.fontFamily
+                onActionTriggered: root.bridge.requestRefresh()
+            }
 
             Column {
-                visible: root.sources.length > 0
+                id: sourceSection
+                visible: root.sourceRows.length > 0
                 width: parent.width
                 spacing: theme.spacingMd
 
-                Ui.PanelSectionHeader {
-                    text: root.strings.t("sources.heading", "OBSERVATION SOURCES")
-                    foreground: theme.ink
-                    fontFamily: root.fontFamily
+                Item {
+                    width: parent.width
+                    height: Math.max(sourcesHeader.implicitHeight, setupGuideButton.implicitHeight)
+
+                    Ui.PanelSectionHeader {
+                        id: sourcesHeader
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.strings.t("sources.heading", "OBSERVATION SOURCES")
+                        foreground: theme.ink
+                        fontFamily: root.fontFamily
+                    }
+
+                    Ui.Button {
+                        id: setupGuideButton
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        objectName: "sourcesHeaderSetupGuideButton"
+                        text: root.strings.t("sources.setupGuide", "Setup guide")
+                        bordered: true
+                        foreground: theme.ink
+                        accent: theme.accentText
+                        fontFamily: root.fontFamily
+                        fontSize: theme.fontBodySmall
+                        onClicked: root.setupGuideOpen = true
+                    }
                 }
 
                 Repeater {
-                    id: sourceRows
-                    model: root.sources
+                    id: sourceRowsRepeater
+                    model: root.sourceRows
 
-                    delegate: Rectangle {
-                        id: srcCard
+                    delegate: SourceRow {
+                        id: sourceRow
                         required property var modelData
-                        readonly property bool isSelected: root.navigation.selectedKind === "source"
-                            && root.navigation.selectedId === String(modelData.id || "")
-
-                        width: parent.width
-                        height: srcRow.implicitHeight + Commons.Style.space(18)
-                        radius: Commons.Style.cornerRadius
-                        color: isSelected
-                            ? theme.selectedFill
-                            : (srcMouse.containsMouse ? theme.hoverFill : "transparent")
-
-                        Rectangle {
-                            visible: srcCard.isSelected
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            anchors.topMargin: theme.spacingSm
-                            anchors.bottomMargin: theme.spacingSm
-                            width: Commons.Style.space(2)
-                            color: theme.accentOnSelected
-                        }
-
-                        Column {
-                            id: srcRow
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            anchors.leftMargin: theme.spacingLg
-                            anchors.rightMargin: theme.spacingLg
-                            spacing: theme.spacingXs
-
-                            Item {
-                                width: parent.width
-                                height: Math.max(srcNameText.implicitHeight, srcStatusText.implicitHeight)
-
-                                LanarchyUi.StatusMark {
-                                    id: srcMark
-                                    selected: srcCard.isSelected
-                                    anchors.left: parent.left
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    status: root.statusMarkForSource(srcCard.modelData.status)
-                                    size: Commons.Style.space(8)
-                                    strings: root.strings
-                                }
-
-                                Text {
-                                    id: srcStatusText
-                                    width: Math.min(implicitWidth, parent.width * 0.45)
-                                    elide: Text.ElideRight
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: root.statusLabelForSource(srcCard.modelData.status)
-                                    textFormat: Text.PlainText
-                                    color: srcCard.isSelected ? theme.secondaryOnSelected : theme.colorForStatus(srcCard.modelData.status)
-                                    font.family: root.fontFamily
-                                    font.pixelSize: theme.fontBodySmall
-                                }
-
-                                Text {
-                                    id: srcNameText
-                                    anchors.left: srcMark.right
-                                    anchors.leftMargin: theme.spacingMd
-                                    anchors.right: srcStatusText.left
-                                    anchors.rightMargin: theme.spacingLg
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    elide: Text.ElideRight
-                                    text: String(srcCard.modelData.name || srcCard.modelData.id || "")
-                                    textFormat: Text.PlainText
-                                    color: srcCard.isSelected ? theme.accentOnSelected : theme.ink
-                                    font.family: root.fontFamily
-                                    font.pixelSize: theme.fontBody
-                                    font.bold: true
-                                }
-                            }
-
-                            Text {
-                                visible: srcCard.isSelected && root.navigation.inspectorOpen
-                                width: parent.width
-                                wrapMode: Text.Wrap
-                                text: [srcCard.modelData.providerKind, srcCard.modelData.sourceId,
-                                    srcCard.modelData.observedAt].filter(Boolean).join("  ·  ")
-                                textFormat: Text.PlainText
-                                color: theme.secondaryOnSelected
-                                font.family: root.fontFamily
-                                font.pixelSize: theme.fontBodySmall
-                            }
-
-                            Text {
-                                visible: Boolean(srcCard.modelData.detail)
-                                width: parent.width
-                                leftPadding: Commons.Style.space(16)
-                                wrapMode: Text.WordWrap
-                                text: String(srcCard.modelData.detail || "")
-                                textFormat: Text.PlainText
-                                color: srcCard.isSelected ? theme.secondaryOnSelected : theme.secondary
-                                font.family: root.fontFamily
-                                font.pixelSize: theme.fontBodySmall
-                            }
-
-                            Text {
-                                visible: Array.isArray(srcCard.modelData.capabilities) && srcCard.modelData.capabilities.length > 0
-                                width: parent.width
-                                leftPadding: Commons.Style.space(16)
-                                wrapMode: Text.WordWrap
-                                text: Array.isArray(srcCard.modelData.capabilities) ? srcCard.modelData.capabilities.join("  ·  ") : ""
-                                textFormat: Text.PlainText
-                                color: srcCard.isSelected ? theme.secondaryOnSelected : theme.subtle
-                                font.family: root.fontFamily
-                                font.pixelSize: theme.fontCaption
-                            }
-                        }
-
-                        MouseArea {
-                            id: srcMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: root.navigation.select(String(srcCard.modelData.id || ""), "source", true)
-                        }
+                        width: sourceSection.width
+                        row: sourceRow.modelData
+                        selected: root.navigation.selectedKind === "source"
+                            && root.navigation.selectedId === String(sourceRow.modelData.id || "")
+                        expanded: sourceRow.selected && root.navigation.inspectorOpen
+                        strings: root.strings
+                        fontFamily: root.fontFamily
+                        onActivated: root.selectSource(String(sourceRow.modelData.id || ""))
+                        onSetupRequested: root.setupGuideOpen = true
                     }
                 }
             }
 
             Column {
+                id: resolverSection
                 visible: root.resolvers.length > 0
                 width: parent.width
                 spacing: theme.spacingMd
@@ -279,7 +237,7 @@ Item {
                             ? (String(modelData.name || modelData.id || "") + "  ·  " + String(modelData.address))
                             : String(modelData.name || modelData.id || "")
 
-                        width: parent.width
+                        width: resolverSection.width
                         height: Commons.Style.space(34)
                         radius: Commons.Style.cornerRadius
                         color: isSelected
@@ -319,7 +277,8 @@ Item {
                                 ? root.strings.t("resolver.noResponse", "No response")
                                 : Format.formatRtt(resRow.modelData.rttMs)
                             textFormat: Text.PlainText
-                            color: resRow.isSelected ? theme.secondaryOnSelected : String(resRow.modelData.status) === "down" ? theme.statusDown : theme.secondary
+                            color: resRow.isSelected ? theme.secondaryOnSelected
+                                : String(resRow.modelData.status) === "down" ? theme.statusDown : theme.secondary
                             font.family: root.fontFamily
                             font.pixelSize: theme.fontBodySmall
                             font.features: ({ "tnum": 1 })
@@ -351,5 +310,14 @@ Item {
                 }
             }
         }
+    }
+
+    SetupGuideSheet {
+        objectName: "sourcesSetupGuideSheet"
+        anchors.fill: parent
+        opened: root.setupGuideOpen
+        strings: root.strings
+        fontFamily: root.fontFamily
+        onCloseRequested: root.setupGuideOpen = false
     }
 }

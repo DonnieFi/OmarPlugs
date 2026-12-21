@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "donnie.homelab-mesh",
   "name": "Lanarchy",
-  "version": "1.0.0-alpha.1",
+  "version": "1.0.0",
   "author": "Donnie Fiander",
   "license": "MIT",
   "description": "Living architectural LAN atlas, unified Hosts & DNS ledger, and read-only source health in the Omarchy bar.",

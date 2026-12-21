@@ -1,6 +1,7 @@
 """Unit tests for collectors.incidents (hysteresis incident engine & change memory)."""
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import plugin_paths
+from collectors.history_v3 import empty_history_v3, load_history_v3, save_history_v3
 from collectors.incidents import (
     IncidentPolicy,
     acknowledge_arrival,
@@ -884,6 +886,52 @@ class TestIncidentsEngine(unittest.TestCase):
             boot_id="b1",
         )
         self.assertEqual(r_exp["changes"], [])
+
+    def test_both_stores_reject_unsafe_paths_before_any_side_effect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "watched"
+            plugin.mkdir()
+            outside = Path(tmp) / "external"
+            outside.write_text("broken")
+            link = plugin / "outgoing"
+            link.symlink_to(outside)
+            corrupt = plugin / "broken"
+            corrupt.write_text("broken")
+            incoming = Path(tmp) / "incoming"
+            incoming.symlink_to(plugin)
+            with mock.patch.object(plugin_paths, "plugin_config_dir", return_value=plugin), \
+                    mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(plugin)}):
+                for save, load, state in (
+                    (save_incidents_state, load_incidents_state, empty_incidents_state()),
+                    (save_history_v3, load_history_v3, empty_history_v3()),
+                ):
+                    for path in (None, link, corrupt, incoming / "broken"):
+                        with self.subTest(writer=save.__name__, path=path):
+                            with self.assertRaises(ValueError):
+                                save(state, path)
+                            with self.assertRaises(ValueError):
+                                load(path)
+                    self.assertTrue(link.is_symlink())
+                    self.assertEqual(set(plugin.iterdir()), {link, corrupt})
+                    self.assertEqual(outside.read_text(), "broken")
+                    self.assertEqual(corrupt.read_text(), "broken")
+
+    def test_invalid_persisted_incident_entries_are_discarded(self):
+        state = empty_incidents_state()
+        evaluate_incidents(state, _make_snapshot(ts=_ts()))
+        state.update(lastPid="bad", lastCadenceSec={}, networkScope={"subnets": [[]]},
+                     trackers={"bad": {"state": "open", "cleanStreak": "bad"}},
+                     knownHosts={"host:a": {"sightings": []}}, knownDnsRecords={"a": [1]},
+                     linkBaselines={"if:1": {"upgradeStreak": {}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state"
+            path.write_text(json.dumps(state))
+            clean = load_incidents_state(path)
+        self.assertIsNone(clean["lastPid"])
+        self.assertEqual(clean["lastCadenceSec"], 30)
+        for field in ("trackers", "knownHosts", "knownDnsRecords", "linkBaselines"):
+            self.assertEqual(clean[field], {})
+        self.assertFalse(evaluate_incidents(clean, _make_snapshot(ts=_ts(30)))["restartDetected"])
 
     def test_state_atomic_persistence_plugin_refusal_dispatch_and_snapshot_v3_validation(self) -> None:
         state = empty_incidents_state()

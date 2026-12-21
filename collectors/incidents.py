@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import plugin_paths
+from collectors.history_v3 import checked_state_path
 from collectors.identity import normalize_fqdn, normalize_mac, sanitize_plain_text
 from collectors.providers import utc_now_iso
 
@@ -191,7 +192,10 @@ def _parse_ts(ts: str | datetime | None) -> datetime | None:
         return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return None
 
 
 def _format_ts(ts: str | datetime | None) -> str:
@@ -246,7 +250,7 @@ def format_link_speed(mbit: float) -> str:
 
 def default_incidents_state_path() -> Path:
     """Canonical path under ``$XDG_STATE_HOME/lanarchy/incidents-v3.json``."""
-    return plugin_paths.state_dir() / "incidents-v3.json"
+    return checked_state_path(None, "incidents-v3.json")
 
 
 def empty_incidents_state() -> dict[str, Any]:
@@ -282,13 +286,82 @@ def _ensure_state_shape(state: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
+def _strings(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def _counter(value: Any) -> bool:
+    return type(value) is int and 0 <= value < 2**63
+
+
+def _valid_tracker(key: str, entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and entry.get("id") == key
+        and isinstance(entry.get("kind"), str)
+        and entry.get("state") in ("open", "pending")
+        and _parse_ts(entry.get("firstSeen")) is not None
+        and _parse_ts(entry.get("lastSeen")) is not None
+        and _strings(entry.get("subjects")) and bool(entry["subjects"])
+        and _strings(entry.get("dependencies", []))
+        and _strings(entry.get("resolverIds", []))
+        and isinstance(entry.get("flapSubject", ""), str)
+        and isinstance(entry.get("evidence", []), list)
+        and all(isinstance(e, dict) for e in entry.get("evidence", []))
+        and _counter(entry.get("cleanStreak"))
+        and _counter(entry.get("consecutiveFailures"))
+        and type(entry.get("confidence")) in (float, int)
+        and 0 <= entry["confidence"] <= 1
+    )
+
+
+def _validate_loaded_state(raw: dict[str, Any]) -> dict[str, Any]:
+    state = _ensure_state_shape(raw)
+    if not _counter(state["lastPid"]):
+        state["lastPid"] = None
+    if not _counter(state["lastCadenceSec"]) or not 0 < state["lastCadenceSec"] <= 86400:
+        state["lastCadenceSec"] = 30
+    if not isinstance(state["lastBootId"], str):
+        state["lastBootId"] = None
+    for field in ("baselinedAt", "lastCollectedAt"):
+        if _parse_ts(state[field]) is None:
+            state[field] = None
+    scope = state["networkScope"]
+    if not isinstance(scope, dict) or not _strings(scope.get("subnets", [])):
+        state["networkScope"] = None
+
+    state["trackers"] = {k: v for k, v in state["trackers"].items() if _valid_tracker(k, v)}
+    state["knownHosts"] = {
+        k: v for k, v in state["knownHosts"].items()
+        if isinstance(v, dict) and isinstance(v.get("hostId"), str)
+        and _counter(v.get("sightings")) and _parse_ts(v.get("firstSeen"))
+        and _parse_ts(v["firstSeen"]).year < 9999
+        and (v.get("confirmedAt") is None or _parse_ts(v["confirmedAt"]))
+    }
+    state["knownDnsRecords"] = {k: v for k, v in state["knownDnsRecords"].items() if _strings(v)}
+    state["linkBaselines"] = {
+        k: v for k, v in state["linkBaselines"].items()
+        if isinstance(v, dict) and _counter(v.get("candidateStreak")) and _counter(v.get("upgradeStreak"))
+        and all(v.get(field) is None or _positive_float(v[field]) is not None
+                for field in ("candidateMbit", "upgradeMbit", "baselineMbit"))
+    }
+    state["hostStates"] = {k: v for k, v in state["hostStates"].items()
+                           if v in ("online", "seen_recently", "offline")}
+    state["changes"] = [c for c in state["changes"] if isinstance(c, dict)
+                        and isinstance(c.get("id"), str) and _parse_ts(c.get("ts"))
+                        and _parse_ts(c.get("expiresAt"))]
+    state["mutedSubjects"] = [v for v in state["mutedSubjects"] if isinstance(v, str)]
+    state["transitions"] = {k: v for k, v in state["transitions"].items() if _strings(v)}
+    return state
+
+
 def load_incidents_state(path: Path | None = None) -> dict[str, Any]:
     """Load persisted incident engine state; return clean state if absent/corrupt."""
-    target = Path(path) if path is not None else default_incidents_state_path()
+    target = checked_state_path(path, "incidents-v3.json")
     raw = plugin_paths.load_json_or(target, None)
     if not isinstance(raw, dict) or raw.get("schemaVersion") != INCIDENTS_SCHEMA_VERSION:
         return empty_incidents_state()
-    return _ensure_state_shape(raw)
+    return _validate_loaded_state(raw)
 
 
 def save_incidents_state(
@@ -298,11 +371,7 @@ def save_incidents_state(
     indent: int | None = 2,
 ) -> Path:
     """Atomically write ``incidents-v3.json`` to state dir (never inside plugin tree)."""
-    target = Path(path) if path is not None else default_incidents_state_path()
-    plugin_root = plugin_paths.plugin_config_dir().resolve()
-    resolved_target = target.resolve()
-    if resolved_target == plugin_root or plugin_root in resolved_target.parents:
-        raise ValueError(f"refusing to write incidents state inside plugin directory: {target}")
+    target = checked_state_path(path, "incidents-v3.json")
     _ensure_state_shape(state)
     return plugin_paths.atomic_write_json(target, state, indent=indent)
 
@@ -778,7 +847,7 @@ def _positive_float(raw: Any) -> float | None:
         return None
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(val) or val <= 0:
         return None

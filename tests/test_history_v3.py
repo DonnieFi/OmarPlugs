@@ -80,6 +80,24 @@ class TestHistoryV3(unittest.TestCase):
             self.assertEqual(fresh["schemaVersion"], 3)
             self.assertEqual(fresh["rttSeries"], {})
 
+    def test_structurally_corrupt_store_keeps_only_valid_samples(self):
+        ts = _iso(BASE_DT)
+        raw = dict(empty_history_v3(), cadenceSec="bad", retentionHours=[],
+                   rttSeries={"host:a": [{"ts": ts}, {"ts": ts, "ms": 5}, {"ts": ts, "ms": True}]},
+                   dnsLatencySeries={"dns": [None, {"ts": ts, "ms": -1}]},
+                   byteRateSeries={"host:a": [{"ts": ts, "rxBytesPerSec": 1}]},
+                   httpTtfbSeries={"route": [{"ts": ts, "ms": None, "code": "bad"}]})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history"
+            path.write_text(json.dumps(raw))
+            store = load_history_v3(path)
+        result = export_snapshot_history(store, now=ts)
+        self.assertEqual([p["ms"] for p in result["rttSeries"]["host:a"]], [5])
+        for key in ("dnsLatencySeries", "byteRateSeries", "httpTtfbSeries"):
+            self.assertEqual(result[key], {})
+        self.assertEqual(result["windowHours"], 24)
+        self.assertEqual(store["cadenceSec"], 30)
+
     def test_strict_separation_of_icmp_dns_http_ttfb_and_byte_rates(self) -> None:
         store = empty_history_v3()
         ts = _iso(BASE_DT)

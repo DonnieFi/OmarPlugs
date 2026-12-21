@@ -17,6 +17,7 @@ Pure Python 3 standard library only.
 from __future__ import annotations
 
 import math
+import os
 import statistics
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -66,7 +67,10 @@ def _parse_ts(ts: str | datetime | None) -> datetime | None:
         return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return None
 
 
 def _format_ts(ts: str | datetime | None) -> str:
@@ -116,7 +120,7 @@ def _extract_finite_number(raw: Any) -> float | None:
         return None
     try:
         num = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(num):
         return None
@@ -128,9 +132,25 @@ def _extract_finite_number(raw: Any) -> float | None:
 # ---------------------------------------------------------------------------
 
 
+def checked_state_path(path: Path | None, filename: str) -> Path:
+    """Validate before mkdir, chmod, quarantine or atomic replacement in either v3 store."""
+    if path is None:
+        # plugin_paths.state_dir() would create/chmod the directory before validation.
+        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+        path = root / "lanarchy" / filename
+    target = Path(path)
+    plugin = plugin_paths.plugin_config_dir().resolve()
+    parent = target.parent.resolve()
+    if (target.is_symlink() or parent.is_relative_to(plugin)
+            or target.resolve().is_relative_to(plugin)):
+        raise ValueError(f"unsafe state path (symlink or plugin directory): {target}")
+    # Use the same resolved parent for the temporary file and destination.
+    return parent / target.name
+
+
 def default_history_v3_path() -> Path:
     """Canonical path under ``$XDG_STATE_HOME/lanarchy/history-v3.json``."""
-    return plugin_paths.state_dir() / "history-v3.json"
+    return checked_state_path(None, "history-v3.json")
 
 
 def empty_history_v3(
@@ -161,16 +181,49 @@ def _ensure_store_shape(store: dict[str, Any]) -> dict[str, Any]:
     return store
 
 
+def _valid_sample(name: str, sample: Any) -> bool:
+    if not isinstance(sample, dict) or _parse_ts(sample.get("ts")) is None:
+        return False
+    if name == "rttSeries" and sample.get("kind", "icmp") not in ("icmp", "tcp"):
+        return False
+    if name == "httpTtfbSeries":
+        code = sample.get("code")
+        if code is not None and (type(code) is not int or not 0 <= code <= 999):
+            return False
+        sample.setdefault("code", None)
+    fields = ("rxBytesPerSec", "txBytesPerSec") if name == "byteRateSeries" else ("ms",)
+    return all(key in sample and (
+        sample[key] is None or (type(sample[key]) in (int, float)
+                                and _extract_finite_number(sample[key]) is not None and sample[key] >= 0)
+    ) for key in fields)
+
+
 def load_history_v3(path: Path | None = None) -> dict[str, Any]:
     """Load the separated v3 history store; recover cleanly on missing/corrupt JSON."""
-    target = Path(path) if path is not None else default_history_v3_path()
+    target = checked_state_path(path, "history-v3.json")
     raw = plugin_paths.load_json_or(target, None)
     if not isinstance(raw, dict):
         return empty_history_v3()
     if raw.get("schemaVersion") != HISTORY_SCHEMA_VERSION:
         # Do not silently mix legacy v1/v2 conflated samples into v3 rings.
         return empty_history_v3()
-    return _ensure_store_shape(raw)
+    _ensure_store_shape(raw)
+    for field, default in (("cadenceSec", DEFAULT_CADENCE_SEC), ("retentionHours", DEFAULT_RETENTION_HOURS)):
+        if type(raw[field]) is not int or not 1 <= raw[field] <= 86400:
+            raw[field] = default
+    for name in SERIES_NAMES:
+        valid = {}
+        for sid, samples in raw[name].items():
+            if not sid.strip() or not isinstance(samples, list):
+                continue
+            cleaned = [s for s in samples if _valid_sample(name, s)]
+            if cleaned:
+                cleaned.sort(key=lambda s: _parse_ts(s["ts"]))
+                for sample in cleaned:
+                    sample["ts"] = _format_ts(sample["ts"])
+                valid[sid] = cleaned
+        raw[name] = valid
+    return raw
 
 
 def save_history_v3(
@@ -180,11 +233,7 @@ def save_history_v3(
     indent: int | None = None,
 ) -> Path:
     """Atomically write ``history-v3.json`` to state dir (never inside plugin tree)."""
-    target = Path(path) if path is not None else default_history_v3_path()
-    plugin_root = plugin_paths.plugin_config_dir().resolve()
-    resolved_target = target.resolve()
-    if resolved_target == plugin_root or plugin_root in resolved_target.parents:
-        raise ValueError(f"refusing to write history store inside plugin directory: {target}")
+    target = checked_state_path(path, "history-v3.json")
     _ensure_store_shape(store)
     return plugin_paths.atomic_write_json(target, store, indent=indent)
 

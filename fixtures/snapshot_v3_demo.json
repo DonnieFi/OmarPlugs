@@ -1,0 +1,3514 @@
+{
+  "schemaVersion": 3,
+  "meta": {
+    "schemaVersion": 3,
+    "revision": 42,
+    "collectedAt": "2026-12-21T15:00:00Z",
+    "durationMs": 148,
+    "cadenceSec": 30,
+    "networkScope": {
+      "name": "lan",
+      "gatewayIp": "192.168.1.1",
+      "gatewayMac": "d8:b3:70:18:b4:da",
+      "gatewayHostId": "host:ce7e2786e64b",
+      "localHostId": "host:2ba43c79b3a1",
+      "localHostname": "kiritsuke",
+      "searchDomains": [
+        "lan"
+      ],
+      "subnets": [
+        "192.168.1.0/24",
+        "fd2f:f244:af36:9a81::/64"
+      ]
+    }
+  },
+  "coverage": [
+    {
+      "sourceId": "local:network",
+      "providerKind": "network",
+      "status": "ok",
+      "startedAt": "2026-12-21T14:59:59Z",
+      "finishedAt": "2026-12-21T15:00:00Z",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "capabilities": [
+        "interfaces",
+        "neighbors",
+        "mdns",
+        "ptr"
+      ],
+      "observationCount": 22,
+      "error": null
+    },
+    {
+      "sourceId": "pihole:suji",
+      "providerKind": "dns",
+      "status": "ok",
+      "startedAt": "2026-12-21T14:59:59Z",
+      "finishedAt": "2026-12-21T15:00:00Z",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "capabilities": [
+        "dns_hosts",
+        "dns_cname",
+        "dhcp_leases",
+        "stats",
+        "blocking"
+      ],
+      "observationCount": 12,
+      "error": null
+    },
+    {
+      "sourceId": "pihole:aka",
+      "providerKind": "dns",
+      "status": "ok",
+      "startedAt": "2026-12-21T14:59:59Z",
+      "finishedAt": "2026-12-21T15:00:00Z",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "capabilities": [
+        "dns_hosts",
+        "dns_cname",
+        "dhcp_leases",
+        "stats",
+        "blocking"
+      ],
+      "observationCount": 10,
+      "error": null
+    },
+    {
+      "sourceId": "caddy:yanagiba",
+      "providerKind": "proxy",
+      "status": "ok",
+      "startedAt": "2026-12-21T14:59:59Z",
+      "finishedAt": "2026-12-21T15:00:00Z",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "capabilities": [
+        "http_routes",
+        "subroute_walk"
+      ],
+      "observationCount": 3,
+      "error": null
+    }
+  ],
+  "hosts": [
+    {
+      "id": "host:ce7e2786e64b",
+      "displayName": "redUltra",
+      "displayNameSource": "verified_hostname",
+      "aliases": [
+        {
+          "value": "redUltra",
+          "kind": "client_name",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "redultra.lan",
+          "kind": "dns_record",
+          "sourceId": "pihole:suji",
+          "demoted": false
+        },
+        {
+          "value": "redultra.lan",
+          "kind": "hostname",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "redultra.lan",
+          "kind": "ptr",
+          "sourceId": "local:network",
+          "demoted": false
+        }
+      ],
+      "role": "infra",
+      "isLocalHost": false,
+      "isGateway": true,
+      "presence": "online",
+      "presenceEvidence": [
+        {
+          "signal": "neighbor_reachable",
+          "strength": "strong",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "neighbor REACHABLE on wlp2s0"
+        },
+        {
+          "signal": "unifi_connected",
+          "strength": "strong",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "controller reports client connected"
+        }
+      ],
+      "primaryIp": "192.168.1.1",
+      "primaryMac": "d8:b3:70:18:b4:da",
+      "randomizedMac": false,
+      "vendor": "Ubiquiti",
+      "interfaceIds": [
+        "if:d8:b3:70:18:b4:da"
+      ],
+      "addressIds": [
+        "addr:192.168.1.1"
+      ],
+      "dnsNames": [
+        "redultra.lan"
+      ],
+      "services": [],
+      "badges": [
+        "gateway"
+      ],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:773bdc1dbaba",
+      "displayName": "aka",
+      "displayNameSource": "verified_hostname",
+      "aliases": [
+        {
+          "value": "aka.lan",
+          "kind": "dns_record",
+          "sourceId": "pihole:suji",
+          "demoted": false
+        },
+        {
+          "value": "aka",
+          "kind": "mdns_friendly",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "aka.local",
+          "kind": "mdns_host",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "aka.lan",
+          "kind": "ptr",
+          "sourceId": "local:network",
+          "demoted": false
+        }
+      ],
+      "role": "infra",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "online",
+      "presenceEvidence": [
+        {
+          "signal": "neighbor_reachable",
+          "strength": "strong",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "neighbor REACHABLE on wlp2s0"
+        },
+        {
+          "signal": "mdns_resolved",
+          "strength": "medium",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "mDNS _workstation._tcp resolved"
+        }
+      ],
+      "primaryIp": "192.168.1.11",
+      "primaryMac": "dc:a6:32:15:ee:ae",
+      "randomizedMac": false,
+      "vendor": "Raspberry Pi",
+      "interfaceIds": [
+        "if:dc:a6:32:15:ee:ae",
+        "if:dc:a6:32:15:ee:af"
+      ],
+      "addressIds": [
+        "addr:192.168.1.11",
+        "addr:192.168.1.12"
+      ],
+      "dnsNames": [
+        "aka.lan",
+        "aka.local"
+      ],
+      "services": [
+        {
+          "name": "aka",
+          "serviceType": "_workstation._tcp",
+          "port": 9,
+          "ingress": "mdns",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "observed"
+        }
+      ],
+      "badges": [
+        "resolver",
+        "multi-homed"
+      ],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:5e8452ce3746",
+      "displayName": "suji",
+      "displayNameSource": "local_dns",
+      "aliases": [
+        {
+          "value": "suji.lan",
+          "kind": "dns_record",
+          "sourceId": "pihole:suji",
+          "demoted": false
+        },
+        {
+          "value": "suji.lan",
+          "kind": "ptr",
+          "sourceId": "local:network",
+          "demoted": false
+        }
+      ],
+      "role": "infra",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "online",
+      "presenceEvidence": [
+        {
+          "signal": "neighbor_reachable",
+          "strength": "strong",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "neighbor REACHABLE on wlp2s0"
+        }
+      ],
+      "primaryIp": "192.168.1.7",
+      "primaryMac": "00:23:24:6d:cf:1c",
+      "randomizedMac": false,
+      "vendor": "G-PRO",
+      "interfaceIds": [
+        "if:00:23:24:6d:cf:1c"
+      ],
+      "addressIds": [
+        "addr:192.168.1.7"
+      ],
+      "dnsNames": [
+        "suji.lan"
+      ],
+      "services": [],
+      "badges": [
+        "resolver"
+      ],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:4d1b8caabe37",
+      "displayName": "yanagiba",
+      "displayNameSource": "verified_hostname",
+      "aliases": [
+        {
+          "value": "yanagiba.lan",
+          "kind": "dns_record",
+          "sourceId": "pihole:suji",
+          "demoted": false
+        },
+        {
+          "value": "yanagiba",
+          "kind": "hostname",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "yanagiba.lan",
+          "kind": "ptr",
+          "sourceId": "local:network",
+          "demoted": false
+        }
+      ],
+      "role": "infra",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "online",
+      "presenceEvidence": [
+        {
+          "signal": "neighbor_reachable",
+          "strength": "strong",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "neighbor REACHABLE on wlp2s0"
+        }
+      ],
+      "primaryIp": "192.168.1.10",
+      "primaryMac": "bc:24:11:44:88:10",
+      "randomizedMac": false,
+      "vendor": "Proxmox",
+      "interfaceIds": [
+        "if:bc:24:11:44:88:10"
+      ],
+      "addressIds": [
+        "addr:192.168.1.10"
+      ],
+      "dnsNames": [
+        "yanagiba.lan"
+      ],
+      "services": [],
+      "badges": [
+        "proxy-edge"
+      ],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:fbcda387a4da",
+      "displayName": "deba",
+      "displayNameSource": "verified_hostname",
+      "aliases": [
+        {
+          "value": "deba.lan",
+          "kind": "dns_record",
+          "sourceId": "pihole:suji",
+          "demoted": false
+        },
+        {
+          "value": "media.lan",
+          "kind": "dns_record",
+          "sourceId": "pihole:suji",
+          "demoted": false
+        },
+        {
+          "value": "deba",
+          "kind": "hostname",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "deba.lan",
+          "kind": "ptr",
+          "sourceId": "local:network",
+          "demoted": false
+        }
+      ],
+      "role": "server",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "online",
+      "presenceEvidence": [
+        {
+          "signal": "neighbor_reachable",
+          "strength": "strong",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "neighbor REACHABLE on wlp2s0"
+        }
+      ],
+      "primaryIp": "192.168.1.176",
+      "primaryMac": "18:c0:4d:69:2e:a6",
+      "randomizedMac": false,
+      "vendor": "Gigabyte",
+      "interfaceIds": [
+        "if:18:c0:4d:69:2e:a6"
+      ],
+      "addressIds": [
+        "addr:192.168.1.176"
+      ],
+      "dnsNames": [
+        "deba.lan",
+        "media.lan"
+      ],
+      "services": [
+        {
+          "name": "files.lan",
+          "serviceType": "proxy_vhost",
+          "port": 8080,
+          "ingress": "caddy:yanagiba",
+          "dial": "192.168.1.176:8080",
+          "sourceId": "caddy:yanagiba",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "configured"
+        }
+      ],
+      "badges": [],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:153ba61fe406",
+      "displayName": "homeassistant",
+      "displayNameSource": "local_dns",
+      "aliases": [
+        {
+          "value": "homeassistant.lan",
+          "kind": "dns_record",
+          "sourceId": "pihole:suji",
+          "demoted": false
+        },
+        {
+          "value": "Home Assistant · Home",
+          "kind": "mdns_friendly",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "homeassistant.lan",
+          "kind": "ptr",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "6629267fc2f647008399c0436301d814.local",
+          "kind": "mdns_host",
+          "sourceId": "local:network",
+          "demoted": true
+        }
+      ],
+      "role": "server",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "online",
+      "presenceEvidence": [
+        {
+          "signal": "neighbor_reachable",
+          "strength": "strong",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "neighbor REACHABLE on wlp2s0"
+        },
+        {
+          "signal": "mdns_resolved",
+          "strength": "medium",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "mDNS _home-assistant._tcp resolved"
+        }
+      ],
+      "primaryIp": "192.168.1.178",
+      "primaryMac": "dc:a6:32:27:be:b6",
+      "randomizedMac": false,
+      "vendor": "Raspberry Pi",
+      "interfaceIds": [
+        "if:dc:a6:32:27:be:b6"
+      ],
+      "addressIds": [
+        "addr:192.168.1.178"
+      ],
+      "dnsNames": [
+        "homeassistant.lan"
+      ],
+      "services": [
+        {
+          "name": "Home Assistant · Home",
+          "serviceType": "_home-assistant._tcp",
+          "port": 8123,
+          "ingress": "mdns",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "observed"
+        },
+        {
+          "name": "ha.lan",
+          "serviceType": "proxy_vhost",
+          "port": 8123,
+          "ingress": "caddy:yanagiba",
+          "dial": "192.168.1.178:8123",
+          "sourceId": "caddy:yanagiba",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "configured"
+        }
+      ],
+      "badges": [],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:deb601829135",
+      "displayName": "petty",
+      "displayNameSource": "local_dns",
+      "aliases": [
+        {
+          "value": "petty.lan",
+          "kind": "dns_record",
+          "sourceId": "pihole:suji",
+          "demoted": false
+        },
+        {
+          "value": "petty.lan",
+          "kind": "ptr",
+          "sourceId": "local:network",
+          "demoted": false
+        }
+      ],
+      "role": "server",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "seen_recently",
+      "presenceEvidence": [
+        {
+          "signal": "neighbor_stale",
+          "strength": "medium",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "neighbor STALE on wlp2s0"
+        }
+      ],
+      "primaryIp": "192.168.1.177",
+      "primaryMac": "ec:8e:b5:77:66:a9",
+      "randomizedMac": false,
+      "vendor": "HP",
+      "interfaceIds": [
+        "if:ec:8e:b5:77:66:a9"
+      ],
+      "addressIds": [
+        "addr:192.168.1.177"
+      ],
+      "dnsNames": [
+        "petty.lan"
+      ],
+      "services": [],
+      "badges": [],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:2ba43c79b3a1",
+      "displayName": "kiritsuke",
+      "displayNameSource": "verified_hostname",
+      "aliases": [
+        {
+          "value": "kiritsuke.lan",
+          "kind": "dns_record",
+          "sourceId": "pihole:suji",
+          "demoted": false
+        },
+        {
+          "value": "kiritsuke",
+          "kind": "hostname",
+          "sourceId": "local:network",
+          "demoted": false
+        }
+      ],
+      "role": "workstation",
+      "isLocalHost": true,
+      "isGateway": false,
+      "presence": "online",
+      "presenceEvidence": [
+        {
+          "signal": "local_host",
+          "strength": "strong",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "local interface enp1s0f0"
+        },
+        {
+          "signal": "local_host",
+          "strength": "strong",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "local interface wlp2s0"
+        }
+      ],
+      "primaryIp": "192.168.1.64",
+      "primaryMac": "8c:3b:4a:5b:1a:04",
+      "randomizedMac": false,
+      "vendor": null,
+      "interfaceIds": [
+        "if:8c:3b:4a:5b:1a:04",
+        "if:c4:ef:bb:5a:92:73"
+      ],
+      "addressIds": [
+        "addr:192.168.1.64",
+        "addr:fd2f:f244:af36:9a81::64"
+      ],
+      "dnsNames": [
+        "kiritsuke.lan"
+      ],
+      "services": [
+        {
+          "name": "git.lan",
+          "serviceType": "proxy_vhost",
+          "port": 3000,
+          "ingress": "caddy:yanagiba",
+          "dial": "192.168.1.64:3000",
+          "sourceId": "caddy:yanagiba",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "configured"
+        }
+      ],
+      "badges": [
+        "local-host",
+        "multi-homed"
+      ],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:a1a5cb483cb1",
+      "displayName": "iPad (10)",
+      "displayNameSource": "mdns_friendly",
+      "aliases": [
+        {
+          "value": "iPad (10)",
+          "kind": "mdns_friendly",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "ipad-10.local",
+          "kind": "mdns_host",
+          "sourceId": "local:network",
+          "demoted": false
+        }
+      ],
+      "role": "personal",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "seen_recently",
+      "presenceEvidence": [
+        {
+          "signal": "neighbor_stale",
+          "strength": "medium",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "neighbor STALE on wlp2s0"
+        },
+        {
+          "signal": "mdns_resolved",
+          "strength": "medium",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "mDNS _companion-link._tcp resolved"
+        }
+      ],
+      "primaryIp": "192.168.1.239",
+      "primaryMac": "0e:9e:a5:44:12:88",
+      "randomizedMac": true,
+      "vendor": null,
+      "interfaceIds": [
+        "if:0e:9e:a5:44:12:88"
+      ],
+      "addressIds": [
+        "addr:192.168.1.239"
+      ],
+      "dnsNames": [
+        "ipad-10.local"
+      ],
+      "services": [
+        {
+          "name": "iPad (10)",
+          "serviceType": "_companion-link._tcp",
+          "port": 64743,
+          "ingress": "mdns",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "observed"
+        }
+      ],
+      "badges": [
+        "randomized-mac"
+      ],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:e5df638dd4c0",
+      "displayName": "HP DeskJet 3700 series",
+      "displayNameSource": "mdns_friendly",
+      "aliases": [
+        {
+          "value": "HP DeskJet 3700 series",
+          "kind": "mdns_friendly",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "hp84a93ee99de7.local",
+          "kind": "mdns_host",
+          "sourceId": "local:network",
+          "demoted": true
+        }
+      ],
+      "role": "iot",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "seen_recently",
+      "presenceEvidence": [
+        {
+          "signal": "mdns_resolved",
+          "strength": "medium",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "mDNS _ipps._tcp resolved"
+        }
+      ],
+      "primaryIp": "192.168.1.57",
+      "primaryMac": "84:a9:3e:e9:9d:e7",
+      "randomizedMac": false,
+      "vendor": "HP",
+      "interfaceIds": [
+        "if:84:a9:3e:e9:9d:e7"
+      ],
+      "addressIds": [
+        "addr:192.168.1.57"
+      ],
+      "dnsNames": [],
+      "services": [
+        {
+          "name": "HP DeskJet 3700 series",
+          "serviceType": "_ipps._tcp",
+          "port": 443,
+          "ingress": "mdns",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "observed"
+        }
+      ],
+      "badges": [
+        "iot"
+      ],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:9ed88acd236e",
+      "displayName": "Living Room",
+      "displayNameSource": "mdns_friendly",
+      "aliases": [
+        {
+          "value": "Living Room",
+          "kind": "mdns_friendly",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "sonos-000e58c66ac6.local",
+          "kind": "mdns_host",
+          "sourceId": "local:network",
+          "demoted": true
+        }
+      ],
+      "role": "iot",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "seen_recently",
+      "presenceEvidence": [
+        {
+          "signal": "mdns_resolved",
+          "strength": "medium",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "mDNS _sonos._tcp resolved"
+        }
+      ],
+      "primaryIp": "192.168.1.161",
+      "primaryMac": "00:0e:58:c6:6a:c6",
+      "randomizedMac": false,
+      "vendor": "Sonos",
+      "interfaceIds": [
+        "if:00:0e:58:c6:6a:c6"
+      ],
+      "addressIds": [
+        "addr:192.168.1.161"
+      ],
+      "dnsNames": [],
+      "services": [
+        {
+          "name": "Living Room",
+          "serviceType": "_sonos._tcp",
+          "port": 1443,
+          "ingress": "mdns",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "observed"
+        }
+      ],
+      "badges": [
+        "iot"
+      ],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:d9ab121e2136",
+      "displayName": "Living Room TV",
+      "displayNameSource": "mdns_friendly",
+      "aliases": [
+        {
+          "value": "Living Room TV",
+          "kind": "mdns_friendly",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "android_vga41jid.local",
+          "kind": "mdns_host",
+          "sourceId": "local:network",
+          "demoted": true
+        },
+        {
+          "value": "b7eb562d-8672-c52a-df4f-989116413dd1.local",
+          "kind": "mdns_host",
+          "sourceId": "local:network",
+          "demoted": true
+        }
+      ],
+      "role": "iot",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "seen_recently",
+      "presenceEvidence": [
+        {
+          "signal": "mdns_resolved",
+          "strength": "medium",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "mDNS _androidtvremote2._tcp resolved"
+        },
+        {
+          "signal": "mdns_resolved",
+          "strength": "medium",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "mDNS _googlecast._tcp resolved"
+        }
+      ],
+      "primaryIp": "192.168.1.112",
+      "primaryMac": null,
+      "randomizedMac": false,
+      "vendor": null,
+      "interfaceIds": [],
+      "addressIds": [
+        "addr:192.168.1.112"
+      ],
+      "dnsNames": [],
+      "services": [
+        {
+          "name": "Living Room TV",
+          "serviceType": "_androidtvremote2._tcp",
+          "port": 6466,
+          "ingress": "mdns",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "observed"
+        },
+        {
+          "name": "Living Room TV",
+          "serviceType": "_googlecast._tcp",
+          "port": 8009,
+          "ingress": "mdns",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "observed"
+        }
+      ],
+      "badges": [
+        "iot"
+      ],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    },
+    {
+      "id": "host:4d50f5e83931",
+      "displayName": "Sovereign Voice",
+      "displayNameSource": "mdns_friendly",
+      "aliases": [
+        {
+          "value": "Sovereign Voice",
+          "kind": "mdns_friendly",
+          "sourceId": "local:network",
+          "demoted": false
+        },
+        {
+          "value": "sovereign-voice.local",
+          "kind": "mdns_host",
+          "sourceId": "local:network",
+          "demoted": false
+        }
+      ],
+      "role": "iot",
+      "isLocalHost": false,
+      "isGateway": false,
+      "presence": "seen_recently",
+      "presenceEvidence": [
+        {
+          "signal": "mdns_resolved",
+          "strength": "medium",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "detail": "mDNS _esphomelib._tcp resolved"
+        }
+      ],
+      "primaryIp": "192.168.1.195",
+      "primaryMac": "44:bd:8d:78:e1:88",
+      "randomizedMac": false,
+      "vendor": "Espressif",
+      "interfaceIds": [
+        "if:44:bd:8d:78:e1:88"
+      ],
+      "addressIds": [
+        "addr:192.168.1.195"
+      ],
+      "dnsNames": [
+        "sovereign-voice.local"
+      ],
+      "services": [
+        {
+          "name": "Sovereign Voice",
+          "serviceType": "_esphomelib._tcp",
+          "port": 6053,
+          "ingress": "mdns",
+          "sourceId": "local:network",
+          "observedAt": "2026-12-21T15:00:00Z",
+          "provenance": "observed"
+        }
+      ],
+      "badges": [
+        "iot"
+      ],
+      "mergeSuggestions": [],
+      "firstSeen": "2026-12-21T15:00:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceIds": [
+        "local:network"
+      ],
+      "provenance": "observed"
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "if:dc:a6:32:27:be:b6",
+      "hostId": "host:153ba61fe406",
+      "name": null,
+      "mac": "dc:a6:32:27:be:b6",
+      "randomizedMac": false,
+      "vendor": "Raspberry Pi",
+      "operstate": "unknown",
+      "isVirtual": false,
+      "isWireless": null,
+      "linkSpeedMbit": null,
+      "rxBytes": null,
+      "txBytes": null,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [
+        "192.168.1.178"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:8c:3b:4a:5b:1a:04",
+      "hostId": "host:2ba43c79b3a1",
+      "name": "wlp2s0",
+      "mac": "8c:3b:4a:5b:1a:04",
+      "randomizedMac": false,
+      "vendor": null,
+      "operstate": "up",
+      "isVirtual": false,
+      "isWireless": true,
+      "linkSpeedMbit": 866.7,
+      "rxBytes": 1084365897,
+      "txBytes": 138908771,
+      "rxBytesPerSec": 482150.0,
+      "txBytesPerSec": 96420.0,
+      "addresses": [
+        "192.168.1.64",
+        "fd2f:f244:af36:9a81::64"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:c4:ef:bb:5a:92:73",
+      "hostId": "host:2ba43c79b3a1",
+      "name": "enp1s0f0",
+      "mac": "c4:ef:bb:5a:92:73",
+      "randomizedMac": false,
+      "vendor": null,
+      "operstate": "down",
+      "isVirtual": false,
+      "isWireless": false,
+      "linkSpeedMbit": null,
+      "rxBytes": 0,
+      "txBytes": 0,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:bc:24:11:44:88:10",
+      "hostId": "host:4d1b8caabe37",
+      "name": "eth0",
+      "mac": "bc:24:11:44:88:10",
+      "randomizedMac": false,
+      "vendor": "Proxmox",
+      "operstate": "up",
+      "isVirtual": false,
+      "isWireless": false,
+      "linkSpeedMbit": 1000.0,
+      "rxBytes": 3210450000,
+      "txBytes": 3198220000,
+      "rxBytesPerSec": 2140000.0,
+      "txBytesPerSec": 2095000.0,
+      "addresses": [
+        "192.168.1.10"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:44:bd:8d:78:e1:88",
+      "hostId": "host:4d50f5e83931",
+      "name": null,
+      "mac": "44:bd:8d:78:e1:88",
+      "randomizedMac": false,
+      "vendor": "Espressif",
+      "operstate": "unknown",
+      "isVirtual": false,
+      "isWireless": null,
+      "linkSpeedMbit": null,
+      "rxBytes": null,
+      "txBytes": null,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [
+        "192.168.1.195"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:00:23:24:6d:cf:1c",
+      "hostId": "host:5e8452ce3746",
+      "name": null,
+      "mac": "00:23:24:6d:cf:1c",
+      "randomizedMac": false,
+      "vendor": "G-PRO",
+      "operstate": "unknown",
+      "isVirtual": false,
+      "isWireless": null,
+      "linkSpeedMbit": null,
+      "rxBytes": null,
+      "txBytes": null,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [
+        "192.168.1.7"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:dc:a6:32:15:ee:ae",
+      "hostId": "host:773bdc1dbaba",
+      "name": null,
+      "mac": "dc:a6:32:15:ee:ae",
+      "randomizedMac": false,
+      "vendor": "Raspberry Pi",
+      "operstate": "unknown",
+      "isVirtual": false,
+      "isWireless": null,
+      "linkSpeedMbit": null,
+      "rxBytes": null,
+      "txBytes": null,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [
+        "192.168.1.11"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:dc:a6:32:15:ee:af",
+      "hostId": "host:773bdc1dbaba",
+      "name": null,
+      "mac": "dc:a6:32:15:ee:af",
+      "randomizedMac": false,
+      "vendor": "Raspberry Pi",
+      "operstate": "unknown",
+      "isVirtual": false,
+      "isWireless": null,
+      "linkSpeedMbit": null,
+      "rxBytes": null,
+      "txBytes": null,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [
+        "192.168.1.12"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:00:0e:58:c6:6a:c6",
+      "hostId": "host:9ed88acd236e",
+      "name": null,
+      "mac": "00:0e:58:c6:6a:c6",
+      "randomizedMac": false,
+      "vendor": "Sonos",
+      "operstate": "unknown",
+      "isVirtual": false,
+      "isWireless": null,
+      "linkSpeedMbit": null,
+      "rxBytes": null,
+      "txBytes": null,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [
+        "192.168.1.161"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:0e:9e:a5:44:12:88",
+      "hostId": "host:a1a5cb483cb1",
+      "name": null,
+      "mac": "0e:9e:a5:44:12:88",
+      "randomizedMac": true,
+      "vendor": null,
+      "operstate": "unknown",
+      "isVirtual": false,
+      "isWireless": null,
+      "linkSpeedMbit": null,
+      "rxBytes": null,
+      "txBytes": null,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [
+        "192.168.1.239"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:d8:b3:70:18:b4:da",
+      "hostId": "host:ce7e2786e64b",
+      "name": null,
+      "mac": "d8:b3:70:18:b4:da",
+      "randomizedMac": false,
+      "vendor": "Ubiquiti",
+      "operstate": "unknown",
+      "isVirtual": false,
+      "isWireless": null,
+      "linkSpeedMbit": null,
+      "rxBytes": null,
+      "txBytes": null,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [
+        "192.168.1.1"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:ec:8e:b5:77:66:a9",
+      "hostId": "host:deb601829135",
+      "name": null,
+      "mac": "ec:8e:b5:77:66:a9",
+      "randomizedMac": false,
+      "vendor": "HP",
+      "operstate": "unknown",
+      "isVirtual": false,
+      "isWireless": null,
+      "linkSpeedMbit": null,
+      "rxBytes": null,
+      "txBytes": null,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [
+        "192.168.1.177"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:84:a9:3e:e9:9d:e7",
+      "hostId": "host:e5df638dd4c0",
+      "name": null,
+      "mac": "84:a9:3e:e9:9d:e7",
+      "randomizedMac": false,
+      "vendor": "HP",
+      "operstate": "unknown",
+      "isVirtual": false,
+      "isWireless": null,
+      "linkSpeedMbit": null,
+      "rxBytes": null,
+      "txBytes": null,
+      "rxBytesPerSec": null,
+      "txBytesPerSec": null,
+      "addresses": [
+        "192.168.1.57"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "if:18:c0:4d:69:2e:a6",
+      "hostId": "host:fbcda387a4da",
+      "name": "enp3s0",
+      "mac": "18:c0:4d:69:2e:a6",
+      "randomizedMac": false,
+      "vendor": "Gigabyte",
+      "operstate": "up",
+      "isVirtual": false,
+      "isWireless": false,
+      "linkSpeedMbit": 2500.0,
+      "rxBytes": 9823412000,
+      "txBytes": 4512340000,
+      "rxBytesPerSec": 18420000.0,
+      "txBytesPerSec": 6240000.0,
+      "addresses": [
+        "192.168.1.176"
+      ],
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    }
+  ],
+  "addresses": [
+    {
+      "id": "addr:192.168.1.178",
+      "hostId": "host:153ba61fe406",
+      "interfaceId": "if:dc:a6:32:27:be:b6",
+      "ip": "192.168.1.178",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.64",
+      "hostId": "host:2ba43c79b3a1",
+      "interfaceId": "if:8c:3b:4a:5b:1a:04",
+      "ip": "192.168.1.64",
+      "family": "ipv4",
+      "prefixLen": 24,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:fd2f:f244:af36:9a81::64",
+      "hostId": "host:2ba43c79b3a1",
+      "interfaceId": "if:8c:3b:4a:5b:1a:04",
+      "ip": "fd2f:f244:af36:9a81::64",
+      "family": "ipv6",
+      "prefixLen": 64,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.10",
+      "hostId": "host:4d1b8caabe37",
+      "interfaceId": "if:bc:24:11:44:88:10",
+      "ip": "192.168.1.10",
+      "family": "ipv4",
+      "prefixLen": 24,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.195",
+      "hostId": "host:4d50f5e83931",
+      "interfaceId": "if:44:bd:8d:78:e1:88",
+      "ip": "192.168.1.195",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.7",
+      "hostId": "host:5e8452ce3746",
+      "interfaceId": "if:00:23:24:6d:cf:1c",
+      "ip": "192.168.1.7",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.11",
+      "hostId": "host:773bdc1dbaba",
+      "interfaceId": "if:dc:a6:32:15:ee:ae",
+      "ip": "192.168.1.11",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.12",
+      "hostId": "host:773bdc1dbaba",
+      "interfaceId": "if:dc:a6:32:15:ee:af",
+      "ip": "192.168.1.12",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.161",
+      "hostId": "host:9ed88acd236e",
+      "interfaceId": "if:00:0e:58:c6:6a:c6",
+      "ip": "192.168.1.161",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.239",
+      "hostId": "host:a1a5cb483cb1",
+      "interfaceId": "if:0e:9e:a5:44:12:88",
+      "ip": "192.168.1.239",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.1",
+      "hostId": "host:ce7e2786e64b",
+      "interfaceId": "if:d8:b3:70:18:b4:da",
+      "ip": "192.168.1.1",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.112",
+      "hostId": "host:d9ab121e2136",
+      "interfaceId": null,
+      "ip": "192.168.1.112",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.177",
+      "hostId": "host:deb601829135",
+      "interfaceId": "if:ec:8e:b5:77:66:a9",
+      "ip": "192.168.1.177",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.57",
+      "hostId": "host:e5df638dd4c0",
+      "interfaceId": "if:84:a9:3e:e9:9d:e7",
+      "ip": "192.168.1.57",
+      "family": "ipv4",
+      "prefixLen": null,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "addr:192.168.1.176",
+      "hostId": "host:fbcda387a4da",
+      "interfaceId": "if:18:c0:4d:69:2e:a6",
+      "ip": "192.168.1.176",
+      "family": "ipv4",
+      "prefixLen": 24,
+      "scope": "lan",
+      "temporary": false,
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    }
+  ],
+  "resolvers": [
+    {
+      "id": "resolver:192.168.1.7",
+      "name": "suji",
+      "address": "192.168.1.7",
+      "port": 53,
+      "hostId": "host:5e8452ce3746",
+      "interface": "wlp2s0",
+      "isCurrent": true,
+      "accessible": true,
+      "status": "ok",
+      "rttMs": 1.4,
+      "blocking": "enabled",
+      "recordCount": 11,
+      "searchDomains": [
+        "lan"
+      ],
+      "mdnsEnabled": false,
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "resolver:192.168.1.11",
+      "name": "aka",
+      "address": "192.168.1.11",
+      "port": 53,
+      "hostId": "host:773bdc1dbaba",
+      "interface": "wlp2s0",
+      "isCurrent": false,
+      "accessible": true,
+      "status": "ok",
+      "rttMs": 1.8,
+      "blocking": "enabled",
+      "recordCount": 9,
+      "searchDomains": [
+        "lan"
+      ],
+      "mdnsEnabled": false,
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    }
+  ],
+  "records": [
+    {
+      "id": "rec:6f6ef41ba21a",
+      "owner": "*.lan",
+      "type": "A",
+      "value": "192.168.1.10",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:4d1b8caabe37",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:afe3e0218c9b",
+      "owner": "*.lan",
+      "type": "A",
+      "value": "192.168.1.10",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:4d1b8caabe37",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:b2c52a84459f",
+      "owner": "aka.lan",
+      "type": "A",
+      "value": "192.168.1.11",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:773bdc1dbaba",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:40c2663feff2",
+      "owner": "aka.lan",
+      "type": "A",
+      "value": "192.168.1.11",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:773bdc1dbaba",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:37306a4688a9",
+      "owner": "deba.lan",
+      "type": "A",
+      "value": "192.168.1.176",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:fbcda387a4da",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:45adb8cff6f3",
+      "owner": "deba.lan",
+      "type": "A",
+      "value": "192.168.1.176",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:fbcda387a4da",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:cf18ef6d5485",
+      "owner": "homeassistant.lan",
+      "type": "A",
+      "value": "192.168.1.178",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:153ba61fe406",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:7b9c7bc73256",
+      "owner": "homeassistant.lan",
+      "type": "A",
+      "value": "192.168.1.178",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:153ba61fe406",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:2756bead2a53",
+      "owner": "kiritsuke.lan",
+      "type": "A",
+      "value": "192.168.1.64",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:2ba43c79b3a1",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:2254c7b878a2",
+      "owner": "kiritsuke.lan",
+      "type": "A",
+      "value": "192.168.1.64",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:2ba43c79b3a1",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:74c8c385f7ab",
+      "owner": "media.lan",
+      "type": "A",
+      "value": "192.168.1.176",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:fbcda387a4da",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:7a037981cc82",
+      "owner": "oldbox.lan",
+      "type": "A",
+      "value": "192.168.1.250",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": null,
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:fd46da32c5a7",
+      "owner": "petty.lan",
+      "type": "A",
+      "value": "192.168.1.177",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:deb601829135",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:ad7bb4358395",
+      "owner": "petty.lan",
+      "type": "A",
+      "value": "192.168.1.177",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:deb601829135",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:fa4a1ea1bc11",
+      "owner": "redultra.lan",
+      "type": "A",
+      "value": "192.168.1.1",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:ce7e2786e64b",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:2e94fa2ba0f1",
+      "owner": "redultra.lan",
+      "type": "A",
+      "value": "192.168.1.1",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:ce7e2786e64b",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:753c35ee1c6a",
+      "owner": "suji.lan",
+      "type": "A",
+      "value": "192.168.1.7",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:5e8452ce3746",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:f9f37c0d5b84",
+      "owner": "suji.lan",
+      "type": "A",
+      "value": "192.168.1.7",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:5e8452ce3746",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:d4c38947d4a6",
+      "owner": "yanagiba.lan",
+      "type": "A",
+      "value": "192.168.1.10",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:4d1b8caabe37",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "rec:2e13d275f804",
+      "owner": "yanagiba.lan",
+      "type": "A",
+      "value": "192.168.1.10",
+      "ttl": 300,
+      "enabled": true,
+      "origin": "configured",
+      "scope": "lan",
+      "hostId": "host:4d1b8caabe37",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    }
+  ],
+  "dnsDiffs": [
+    {
+      "id": "diff:media.lan",
+      "owner": "media.lan",
+      "kind": "effective_drift",
+      "severity": "warn",
+      "summary": "suji answers 192.168.1.176 while aka has no record (NXDOMAIN)",
+      "resolvers": {
+        "resolver:192.168.1.7": {
+          "name": "suji",
+          "answers": [
+            "192.168.1.176"
+          ],
+          "status": "ok"
+        },
+        "resolver:192.168.1.11": {
+          "name": "aka",
+          "answers": [],
+          "status": "ok"
+        }
+      },
+      "sourceId": "dns:diff",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "derived"
+    },
+    {
+      "id": "diff:oldbox.lan",
+      "owner": "oldbox.lan",
+      "kind": "dangling_a",
+      "severity": "warn",
+      "summary": "suji points oldbox.lan to 192.168.1.250 with no known host owner; absent on aka",
+      "resolvers": {
+        "resolver:192.168.1.7": {
+          "name": "suji",
+          "answers": [
+            "192.168.1.250"
+          ],
+          "status": "ok"
+        },
+        "resolver:192.168.1.11": {
+          "name": "aka",
+          "answers": [],
+          "status": "ok"
+        }
+      },
+      "sourceId": "dns:diff",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "derived"
+    }
+  ],
+  "routes": [
+    {
+      "id": "route:git.lan",
+      "hostPatterns": [
+        "git.lan"
+      ],
+      "pathPatterns": [
+        "/"
+      ],
+      "upstreams": [
+        {
+          "dial": "192.168.1.64:3000",
+          "host": "192.168.1.64",
+          "port": 3000,
+          "scheme": "http",
+          "backendHostId": "host:2ba43c79b3a1"
+        }
+      ],
+      "proxyHostId": "host:4d1b8caabe37",
+      "backendHostIds": [
+        "host:2ba43c79b3a1"
+      ],
+      "unresolved": null,
+      "sourceId": "caddy:yanagiba",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "route:files.lan",
+      "hostPatterns": [
+        "files.lan"
+      ],
+      "pathPatterns": [
+        "/"
+      ],
+      "upstreams": [
+        {
+          "dial": "192.168.1.176:8080",
+          "host": "192.168.1.176",
+          "port": 8080,
+          "scheme": "http",
+          "backendHostId": "host:fbcda387a4da"
+        }
+      ],
+      "proxyHostId": "host:4d1b8caabe37",
+      "backendHostIds": [
+        "host:fbcda387a4da"
+      ],
+      "unresolved": null,
+      "sourceId": "caddy:yanagiba",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "route:ha.lan",
+      "hostPatterns": [
+        "ha.lan"
+      ],
+      "pathPatterns": [
+        "/"
+      ],
+      "upstreams": [
+        {
+          "dial": "192.168.1.178:8123",
+          "host": "192.168.1.178",
+          "port": 8123,
+          "scheme": "http",
+          "backendHostId": "host:153ba61fe406"
+        }
+      ],
+      "proxyHostId": "host:4d1b8caabe37",
+      "backendHostIds": [
+        "host:153ba61fe406"
+      ],
+      "unresolved": null,
+      "sourceId": "caddy:yanagiba",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge:8aee5a3d1c18",
+      "kind": "proxy_route",
+      "fromId": "host:4d1b8caabe37",
+      "toId": "host:2ba43c79b3a1",
+      "label": "git.lan",
+      "hostPatterns": [
+        "git.lan"
+      ],
+      "dial": "192.168.1.64:3000",
+      "sourceId": "caddy:yanagiba",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:92052a305f83",
+      "kind": "proxy_route",
+      "fromId": "host:4d1b8caabe37",
+      "toId": "host:fbcda387a4da",
+      "label": "files.lan",
+      "hostPatterns": [
+        "files.lan"
+      ],
+      "dial": "192.168.1.176:8080",
+      "sourceId": "caddy:yanagiba",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:655538f51e3a",
+      "kind": "proxy_route",
+      "fromId": "host:4d1b8caabe37",
+      "toId": "host:153ba61fe406",
+      "label": "ha.lan",
+      "hostPatterns": [
+        "ha.lan"
+      ],
+      "dial": "192.168.1.178:8123",
+      "sourceId": "caddy:yanagiba",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:915d008d00f2",
+      "kind": "default_route",
+      "fromId": "host:2ba43c79b3a1",
+      "toId": "host:ce7e2786e64b",
+      "label": "wlp2s0",
+      "sourceId": "local:network",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "observed"
+    },
+    {
+      "id": "edge:d89611b9f622",
+      "kind": "dns_a",
+      "fromId": "rec:6f6ef41ba21a",
+      "toId": "host:4d1b8caabe37",
+      "label": "*.lan",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:c09021311d17",
+      "kind": "dns_a",
+      "fromId": "rec:afe3e0218c9b",
+      "toId": "host:4d1b8caabe37",
+      "label": "*.lan",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:745be181641b",
+      "kind": "dns_a",
+      "fromId": "rec:b2c52a84459f",
+      "toId": "host:773bdc1dbaba",
+      "label": "aka.lan",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:b54449e7f617",
+      "kind": "dns_a",
+      "fromId": "rec:40c2663feff2",
+      "toId": "host:773bdc1dbaba",
+      "label": "aka.lan",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:bded2cec27e8",
+      "kind": "dns_a",
+      "fromId": "rec:37306a4688a9",
+      "toId": "host:fbcda387a4da",
+      "label": "deba.lan",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:601b2b305301",
+      "kind": "dns_a",
+      "fromId": "rec:45adb8cff6f3",
+      "toId": "host:fbcda387a4da",
+      "label": "deba.lan",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:9ff00b0dbecb",
+      "kind": "dns_a",
+      "fromId": "rec:cf18ef6d5485",
+      "toId": "host:153ba61fe406",
+      "label": "homeassistant.lan",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:fc07ad53c8f9",
+      "kind": "dns_a",
+      "fromId": "rec:7b9c7bc73256",
+      "toId": "host:153ba61fe406",
+      "label": "homeassistant.lan",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:ea0f3e09f603",
+      "kind": "dns_a",
+      "fromId": "rec:2756bead2a53",
+      "toId": "host:2ba43c79b3a1",
+      "label": "kiritsuke.lan",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:1ece9ad123b7",
+      "kind": "dns_a",
+      "fromId": "rec:2254c7b878a2",
+      "toId": "host:2ba43c79b3a1",
+      "label": "kiritsuke.lan",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:611a870c231f",
+      "kind": "dns_a",
+      "fromId": "rec:74c8c385f7ab",
+      "toId": "host:fbcda387a4da",
+      "label": "media.lan",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:32da8729da58",
+      "kind": "dns_a",
+      "fromId": "rec:fd46da32c5a7",
+      "toId": "host:deb601829135",
+      "label": "petty.lan",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:d12b0cb98566",
+      "kind": "dns_a",
+      "fromId": "rec:ad7bb4358395",
+      "toId": "host:deb601829135",
+      "label": "petty.lan",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:e9be6883d71d",
+      "kind": "dns_a",
+      "fromId": "rec:fa4a1ea1bc11",
+      "toId": "host:ce7e2786e64b",
+      "label": "redultra.lan",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:ce60b13068cc",
+      "kind": "dns_a",
+      "fromId": "rec:2e94fa2ba0f1",
+      "toId": "host:ce7e2786e64b",
+      "label": "redultra.lan",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:5ac6a0deb152",
+      "kind": "dns_a",
+      "fromId": "rec:753c35ee1c6a",
+      "toId": "host:5e8452ce3746",
+      "label": "suji.lan",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:1d1fec0ceae9",
+      "kind": "dns_a",
+      "fromId": "rec:f9f37c0d5b84",
+      "toId": "host:5e8452ce3746",
+      "label": "suji.lan",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:fc79fffe5d76",
+      "kind": "dns_a",
+      "fromId": "rec:d4c38947d4a6",
+      "toId": "host:4d1b8caabe37",
+      "label": "yanagiba.lan",
+      "sourceId": "pihole:aka",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    },
+    {
+      "id": "edge:54d33eef6432",
+      "kind": "dns_a",
+      "fromId": "rec:2e13d275f804",
+      "toId": "host:4d1b8caabe37",
+      "label": "yanagiba.lan",
+      "sourceId": "pihole:suji",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "configured"
+    }
+  ],
+  "incidents": [
+    {
+      "id": "inc:dns-drift-media.lan",
+      "kind": "SOURCE_DRIFT",
+      "severity": "warn",
+      "confidence": 0.95,
+      "state": "open",
+      "title": "Resolver drift on media.lan",
+      "detail": "suji resolves media.lan -> 192.168.1.176 (deba), while aka returns no answer.",
+      "subjects": [
+        "host:5e8452ce3746",
+        "host:773bdc1dbaba",
+        "diff:media.lan"
+      ],
+      "firstSeen": "2026-12-21T14:40:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceId": "dns:diff",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "derived"
+    },
+    {
+      "id": "inc:dns-dangling-oldbox.lan",
+      "kind": "DNS_DANGLING_A_AAAA",
+      "severity": "warn",
+      "confidence": 0.9,
+      "state": "open",
+      "title": "Dangling A record oldbox.lan -> 192.168.1.250",
+      "detail": "Configured on suji, but 192.168.1.250 has no lease, neighbor, or host ownership evidence.",
+      "subjects": [
+        "diff:oldbox.lan"
+      ],
+      "firstSeen": "2026-12-21T13:15:00Z",
+      "lastSeen": "2026-12-21T15:00:00Z",
+      "sourceId": "dns:diff",
+      "observedAt": "2026-12-21T15:00:00Z",
+      "provenance": "derived"
+    }
+  ],
+  "history": {
+    "windowHours": 24,
+    "rttSeries": {
+      "host:ce7e2786e64b": [
+        {
+          "ts": "2026-12-20T16:00:00Z",
+          "rttMs": 0.87,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T17:00:00Z",
+          "rttMs": 0.89,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T18:00:00Z",
+          "rttMs": 0.96,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T19:00:00Z",
+          "rttMs": 0.98,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T20:00:00Z",
+          "rttMs": 0.95,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T21:00:00Z",
+          "rttMs": 0.94,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T22:00:00Z",
+          "rttMs": 0.77,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T23:00:00Z",
+          "rttMs": 0.68,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T00:00:00Z",
+          "rttMs": 0.63,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T01:00:00Z",
+          "rttMs": 0.63,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T02:00:00Z",
+          "rttMs": 0.74,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T03:00:00Z",
+          "rttMs": 0.76,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T04:00:00Z",
+          "rttMs": 0.86,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T05:00:00Z",
+          "rttMs": 0.94,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T06:00:00Z",
+          "rttMs": 0.98,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T07:00:00Z",
+          "rttMs": 1.04,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T08:00:00Z",
+          "rttMs": 0.91,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T09:00:00Z",
+          "rttMs": 0.81,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T10:00:00Z",
+          "rttMs": 0.72,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T11:00:00Z",
+          "rttMs": 0.65,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T12:00:00Z",
+          "rttMs": 0.69,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T13:00:00Z",
+          "rttMs": 0.65,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T14:00:00Z",
+          "rttMs": 0.72,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T15:00:00Z",
+          "rttMs": 0.82,
+          "kind": "icmp"
+        }
+      ],
+      "host:5e8452ce3746": [
+        {
+          "ts": "2026-12-20T16:00:00Z",
+          "rttMs": 1.47,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T17:00:00Z",
+          "rttMs": 1.49,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T18:00:00Z",
+          "rttMs": 1.56,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T19:00:00Z",
+          "rttMs": 1.58,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T20:00:00Z",
+          "rttMs": 1.55,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T21:00:00Z",
+          "rttMs": 1.54,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T22:00:00Z",
+          "rttMs": 1.37,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T23:00:00Z",
+          "rttMs": 1.28,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T00:00:00Z",
+          "rttMs": 1.23,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T01:00:00Z",
+          "rttMs": 1.23,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T02:00:00Z",
+          "rttMs": 1.34,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T03:00:00Z",
+          "rttMs": 1.36,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T04:00:00Z",
+          "rttMs": 1.46,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T05:00:00Z",
+          "rttMs": 1.54,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T06:00:00Z",
+          "rttMs": 1.58,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T07:00:00Z",
+          "rttMs": 1.64,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T08:00:00Z",
+          "rttMs": 1.51,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T09:00:00Z",
+          "rttMs": 1.41,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T10:00:00Z",
+          "rttMs": 1.32,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T11:00:00Z",
+          "rttMs": 1.25,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T12:00:00Z",
+          "rttMs": 1.29,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T13:00:00Z",
+          "rttMs": 1.25,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T14:00:00Z",
+          "rttMs": 1.32,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T15:00:00Z",
+          "rttMs": 1.42,
+          "kind": "dns"
+        }
+      ],
+      "host:773bdc1dbaba": [
+        {
+          "ts": "2026-12-20T16:00:00Z",
+          "rttMs": 1.87,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T17:00:00Z",
+          "rttMs": 1.89,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T18:00:00Z",
+          "rttMs": 1.96,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T19:00:00Z",
+          "rttMs": 1.98,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T20:00:00Z",
+          "rttMs": 1.95,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T21:00:00Z",
+          "rttMs": 1.94,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T22:00:00Z",
+          "rttMs": 1.77,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-20T23:00:00Z",
+          "rttMs": 1.68,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T00:00:00Z",
+          "rttMs": 1.63,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T01:00:00Z",
+          "rttMs": 1.63,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T02:00:00Z",
+          "rttMs": 1.74,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T03:00:00Z",
+          "rttMs": 1.76,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T04:00:00Z",
+          "rttMs": 1.86,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T05:00:00Z",
+          "rttMs": 1.94,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T06:00:00Z",
+          "rttMs": 1.98,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T07:00:00Z",
+          "rttMs": 2.04,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T08:00:00Z",
+          "rttMs": 1.91,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T09:00:00Z",
+          "rttMs": 1.81,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T10:00:00Z",
+          "rttMs": 1.72,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T11:00:00Z",
+          "rttMs": 1.65,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T12:00:00Z",
+          "rttMs": 1.69,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T13:00:00Z",
+          "rttMs": 1.65,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T14:00:00Z",
+          "rttMs": 1.72,
+          "kind": "dns"
+        },
+        {
+          "ts": "2026-12-21T15:00:00Z",
+          "rttMs": 1.82,
+          "kind": "dns"
+        }
+      ],
+      "host:4d1b8caabe37": [
+        {
+          "ts": "2026-12-20T16:00:00Z",
+          "rttMs": 1.17,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T17:00:00Z",
+          "rttMs": 1.19,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T18:00:00Z",
+          "rttMs": 1.26,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T19:00:00Z",
+          "rttMs": 1.28,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T20:00:00Z",
+          "rttMs": 1.25,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T21:00:00Z",
+          "rttMs": 1.24,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T22:00:00Z",
+          "rttMs": 1.07,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T23:00:00Z",
+          "rttMs": 0.98,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T00:00:00Z",
+          "rttMs": 0.93,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T01:00:00Z",
+          "rttMs": 0.93,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T02:00:00Z",
+          "rttMs": 1.04,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T03:00:00Z",
+          "rttMs": 1.06,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T04:00:00Z",
+          "rttMs": 1.16,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T05:00:00Z",
+          "rttMs": 1.24,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T06:00:00Z",
+          "rttMs": 1.28,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T07:00:00Z",
+          "rttMs": 1.34,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T08:00:00Z",
+          "rttMs": 1.21,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T09:00:00Z",
+          "rttMs": 1.11,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T10:00:00Z",
+          "rttMs": 1.02,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T11:00:00Z",
+          "rttMs": 0.95,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T12:00:00Z",
+          "rttMs": 0.99,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T13:00:00Z",
+          "rttMs": 0.95,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T14:00:00Z",
+          "rttMs": 1.02,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T15:00:00Z",
+          "rttMs": 1.12,
+          "kind": "tcp"
+        }
+      ],
+      "host:fbcda387a4da": [
+        {
+          "ts": "2026-12-20T16:00:00Z",
+          "rttMs": 0.97,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T17:00:00Z",
+          "rttMs": 0.99,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T18:00:00Z",
+          "rttMs": 1.06,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T19:00:00Z",
+          "rttMs": 1.08,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T20:00:00Z",
+          "rttMs": 1.05,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T21:00:00Z",
+          "rttMs": 1.04,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T22:00:00Z",
+          "rttMs": 0.87,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T23:00:00Z",
+          "rttMs": 0.78,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T00:00:00Z",
+          "rttMs": 0.73,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T01:00:00Z",
+          "rttMs": 0.73,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T02:00:00Z",
+          "rttMs": 0.84,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T03:00:00Z",
+          "rttMs": 0.86,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T04:00:00Z",
+          "rttMs": 0.96,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T05:00:00Z",
+          "rttMs": 1.04,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T06:00:00Z",
+          "rttMs": 1.08,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T07:00:00Z",
+          "rttMs": 1.14,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T08:00:00Z",
+          "rttMs": 1.01,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T09:00:00Z",
+          "rttMs": 0.91,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T10:00:00Z",
+          "rttMs": 0.82,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T11:00:00Z",
+          "rttMs": 0.75,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T12:00:00Z",
+          "rttMs": 0.79,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T13:00:00Z",
+          "rttMs": 0.75,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T14:00:00Z",
+          "rttMs": 0.82,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T15:00:00Z",
+          "rttMs": 0.92,
+          "kind": "icmp"
+        }
+      ],
+      "host:2ba43c79b3a1": [
+        {
+          "ts": "2026-12-20T16:00:00Z",
+          "rttMs": 0.47,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T17:00:00Z",
+          "rttMs": 0.49,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T18:00:00Z",
+          "rttMs": 0.56,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T19:00:00Z",
+          "rttMs": 0.58,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T20:00:00Z",
+          "rttMs": 0.55,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T21:00:00Z",
+          "rttMs": 0.54,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T22:00:00Z",
+          "rttMs": 0.37,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-20T23:00:00Z",
+          "rttMs": 0.28,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T00:00:00Z",
+          "rttMs": 0.23,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T01:00:00Z",
+          "rttMs": 0.23,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T02:00:00Z",
+          "rttMs": 0.34,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T03:00:00Z",
+          "rttMs": 0.36,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T04:00:00Z",
+          "rttMs": 0.46,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T05:00:00Z",
+          "rttMs": 0.54,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T06:00:00Z",
+          "rttMs": 0.58,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T07:00:00Z",
+          "rttMs": 0.64,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T08:00:00Z",
+          "rttMs": 0.51,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T09:00:00Z",
+          "rttMs": 0.41,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T10:00:00Z",
+          "rttMs": 0.32,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T11:00:00Z",
+          "rttMs": 0.25,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T12:00:00Z",
+          "rttMs": 0.29,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T13:00:00Z",
+          "rttMs": 0.25,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T14:00:00Z",
+          "rttMs": 0.32,
+          "kind": "icmp"
+        },
+        {
+          "ts": "2026-12-21T15:00:00Z",
+          "rttMs": 0.42,
+          "kind": "icmp"
+        }
+      ],
+      "host:153ba61fe406": [
+        {
+          "ts": "2026-12-20T16:00:00Z",
+          "rttMs": 2.17,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T17:00:00Z",
+          "rttMs": 2.19,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T18:00:00Z",
+          "rttMs": 2.26,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T19:00:00Z",
+          "rttMs": 2.28,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T20:00:00Z",
+          "rttMs": 2.25,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T21:00:00Z",
+          "rttMs": 2.24,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T22:00:00Z",
+          "rttMs": 2.07,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-20T23:00:00Z",
+          "rttMs": 1.98,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T00:00:00Z",
+          "rttMs": 1.93,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T01:00:00Z",
+          "rttMs": 1.93,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T02:00:00Z",
+          "rttMs": 2.04,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T03:00:00Z",
+          "rttMs": 2.06,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T04:00:00Z",
+          "rttMs": 2.16,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T05:00:00Z",
+          "rttMs": 2.24,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T06:00:00Z",
+          "rttMs": 2.28,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T07:00:00Z",
+          "rttMs": 2.34,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T08:00:00Z",
+          "rttMs": 2.21,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T09:00:00Z",
+          "rttMs": 2.11,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T10:00:00Z",
+          "rttMs": 2.02,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T11:00:00Z",
+          "rttMs": 1.95,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T12:00:00Z",
+          "rttMs": 1.99,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T13:00:00Z",
+          "rttMs": 1.95,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T14:00:00Z",
+          "rttMs": 2.02,
+          "kind": "tcp"
+        },
+        {
+          "ts": "2026-12-21T15:00:00Z",
+          "rttMs": 2.12,
+          "kind": "tcp"
+        }
+      ]
+    },
+    "byteRateSeries": {
+      "host:fbcda387a4da": [
+        {
+          "ts": "2026-12-20T16:00:00Z",
+          "rxBytesPerSec": 12375000.0,
+          "txBytesPerSec": 6090000.0
+        },
+        {
+          "ts": "2026-12-20T17:00:00Z",
+          "rxBytesPerSec": 14623890.9,
+          "txBytesPerSec": 6002090.4
+        },
+        {
+          "ts": "2026-12-20T18:00:00Z",
+          "rxBytesPerSec": 16517731.4,
+          "txBytesPerSec": 5749021.2
+        },
+        {
+          "ts": "2026-12-20T19:00:00Z",
+          "rxBytesPerSec": 17757525.7,
+          "txBytesPerSec": 5361478.0
+        },
+        {
+          "ts": "2026-12-20T20:00:00Z",
+          "rxBytesPerSec": 18147537.6,
+          "txBytesPerSec": 4886452.4
+        },
+        {
+          "ts": "2026-12-20T21:00:00Z",
+          "rxBytesPerSec": 17626192.6,
+          "txBytesPerSec": 4898456.8
+        },
+        {
+          "ts": "2026-12-20T22:00:00Z",
+          "rxBytesPerSec": 16275799.9,
+          "txBytesPerSec": 5372026.9
+        },
+        {
+          "ts": "2026-12-20T23:00:00Z",
+          "rxBytesPerSec": 14309556.6,
+          "txBytesPerSec": 5756835.3
+        },
+        {
+          "ts": "2026-12-21T00:00:00Z",
+          "rxBytesPerSec": 12712110.7,
+          "txBytesPerSec": 6006222.4
+        },
+        {
+          "ts": "2026-12-21T01:00:00Z",
+          "rxBytesPerSec": 14930555.6,
+          "txBytesPerSec": 6089948.8
+        },
+        {
+          "ts": "2026-12-21T02:00:00Z",
+          "rxBytesPerSec": 16745534.4,
+          "txBytesPerSec": 5997862.2
+        },
+        {
+          "ts": "2026-12-21T03:00:00Z",
+          "rxBytesPerSec": 17870502.0,
+          "txBytesPerSec": 5741128.6
+        },
+        {
+          "ts": "2026-12-21T04:00:00Z",
+          "rxBytesPerSec": 18127850.6,
+          "txBytesPerSec": 5350878.2
+        },
+        {
+          "ts": "2026-12-21T05:00:00Z",
+          "rxBytesPerSec": 17476950.6,
+          "txBytesPerSec": 4874430.5
+        },
+        {
+          "ts": "2026-12-21T06:00:00Z",
+          "rxBytesPerSec": 16020564.8,
+          "txBytesPerSec": 4910442.9
+        },
+        {
+          "ts": "2026-12-21T07:00:00Z",
+          "rxBytesPerSec": 13988624.5,
+          "txBytesPerSec": 5382523.9
+        },
+        {
+          "ts": "2026-12-21T08:00:00Z",
+          "rxBytesPerSec": 13048071.7,
+          "txBytesPerSec": 5764570.5
+        },
+        {
+          "ts": "2026-12-21T09:00:00Z",
+          "rxBytesPerSec": 15228504.6,
+          "txBytesPerSec": 6010257.8
+        },
+        {
+          "ts": "2026-12-21T10:00:00Z",
+          "rxBytesPerSec": 16958431.9,
+          "txBytesPerSec": 6089795.0
+        },
+        {
+          "ts": "2026-12-21T11:00:00Z",
+          "rxBytesPerSec": 17964736.1,
+          "txBytesPerSec": 5993538.0
+        },
+        {
+          "ts": "2026-12-21T12:00:00Z",
+          "rxBytesPerSec": 18088543.9,
+          "txBytesPerSec": 5733158.3
+        },
+        {
+          "ts": "2026-12-21T13:00:00Z",
+          "rxBytesPerSec": 17310308.7,
+          "txBytesPerSec": 5340228.1
+        },
+        {
+          "ts": "2026-12-21T14:00:00Z",
+          "rxBytesPerSec": 15752896.8,
+          "txBytesPerSec": 4862392.1
+        },
+        {
+          "ts": "2026-12-21T15:00:00Z",
+          "rxBytesPerSec": 13662189.3,
+          "txBytesPerSec": 4922410.0
+        }
+      ],
+      "host:4d1b8caabe37": [
+        {
+          "ts": "2026-12-20T16:00:00Z",
+          "rxBytesPerSec": 1575000.0,
+          "txBytesPerSec": 2152500.0
+        },
+        {
+          "ts": "2026-12-20T17:00:00Z",
+          "rxBytesPerSec": 1861222.5,
+          "txBytesPerSec": 2121428.5
+        },
+        {
+          "ts": "2026-12-20T18:00:00Z",
+          "rxBytesPerSec": 2102256.7,
+          "txBytesPerSec": 2031981.6
+        },
+        {
+          "ts": "2026-12-20T19:00:00Z",
+          "rxBytesPerSec": 2260048.7,
+          "txBytesPerSec": 1895005.2
+        },
+        {
+          "ts": "2026-12-20T20:00:00Z",
+          "rxBytesPerSec": 2309686.6,
+          "txBytesPerSec": 1727108.2
+        },
+        {
+          "ts": "2026-12-20T21:00:00Z",
+          "rxBytesPerSec": 2243333.6,
+          "txBytesPerSec": 1731351.1
+        },
+        {
+          "ts": "2026-12-20T22:00:00Z",
+          "rxBytesPerSec": 2071465.4,
+          "txBytesPerSec": 1898733.6
+        },
+        {
+          "ts": "2026-12-20T23:00:00Z",
+          "rxBytesPerSec": 1821216.3,
+          "txBytesPerSec": 2034743.5
+        },
+        {
+          "ts": "2026-12-21T00:00:00Z",
+          "rxBytesPerSec": 1617905.0,
+          "txBytesPerSec": 2122888.9
+        },
+        {
+          "ts": "2026-12-21T01:00:00Z",
+          "rxBytesPerSec": 1900252.5,
+          "txBytesPerSec": 2152481.9
+        },
+        {
+          "ts": "2026-12-21T02:00:00Z",
+          "rxBytesPerSec": 2131249.8,
+          "txBytesPerSec": 2119934.1
+        },
+        {
+          "ts": "2026-12-21T03:00:00Z",
+          "rxBytesPerSec": 2274427.5,
+          "txBytesPerSec": 2029192.0
+        },
+        {
+          "ts": "2026-12-21T04:00:00Z",
+          "rxBytesPerSec": 2307181.0,
+          "txBytesPerSec": 1891258.7
+        },
+        {
+          "ts": "2026-12-21T05:00:00Z",
+          "rxBytesPerSec": 2224339.2,
+          "txBytesPerSec": 1722859.1
+        },
+        {
+          "ts": "2026-12-21T06:00:00Z",
+          "rxBytesPerSec": 2038981.0,
+          "txBytesPerSec": 1735587.6
+        },
+        {
+          "ts": "2026-12-21T07:00:00Z",
+          "rxBytesPerSec": 1780370.4,
+          "txBytesPerSec": 1902443.8
+        },
+        {
+          "ts": "2026-12-21T08:00:00Z",
+          "rxBytesPerSec": 1660663.7,
+          "txBytesPerSec": 2037477.5
+        },
+        {
+          "ts": "2026-12-21T09:00:00Z",
+          "rxBytesPerSec": 1938173.3,
+          "txBytesPerSec": 2124315.3
+        },
+        {
+          "ts": "2026-12-21T10:00:00Z",
+          "rxBytesPerSec": 2158345.9,
+          "txBytesPerSec": 2152427.6
+        },
+        {
+          "ts": "2026-12-21T11:00:00Z",
+          "rxBytesPerSec": 2286421.0,
+          "txBytesPerSec": 2118405.7
+        },
+        {
+          "ts": "2026-12-21T12:00:00Z",
+          "rxBytesPerSec": 2302178.3,
+          "txBytesPerSec": 2026374.9
+        },
+        {
+          "ts": "2026-12-21T13:00:00Z",
+          "rxBytesPerSec": 2203130.2,
+          "txBytesPerSec": 1887494.4
+        },
+        {
+          "ts": "2026-12-21T14:00:00Z",
+          "rxBytesPerSec": 2004914.1,
+          "txBytesPerSec": 1718604.1
+        },
+        {
+          "ts": "2026-12-21T15:00:00Z",
+          "rxBytesPerSec": 1738824.1,
+          "txBytesPerSec": 1739817.3
+        }
+      ],
+      "host:2ba43c79b3a1": [
+        {
+          "ts": "2026-12-20T16:00:00Z",
+          "rxBytesPerSec": 337500.0,
+          "txBytesPerSec": 96600.0
+        },
+        {
+          "ts": "2026-12-20T17:00:00Z",
+          "rxBytesPerSec": 398833.4,
+          "txBytesPerSec": 95205.6
+        },
+        {
+          "ts": "2026-12-20T18:00:00Z",
+          "rxBytesPerSec": 450483.6,
+          "txBytesPerSec": 91191.4
+        },
+        {
+          "ts": "2026-12-20T19:00:00Z",
+          "rxBytesPerSec": 484296.2,
+          "txBytesPerSec": 85044.1
+        },
+        {
+          "ts": "2026-12-20T20:00:00Z",
+          "rxBytesPerSec": 494932.8,
+          "txBytesPerSec": 77509.2
+        },
+        {
+          "ts": "2026-12-20T21:00:00Z",
+          "rxBytesPerSec": 480714.3,
+          "txBytesPerSec": 77699.7
+        },
+        {
+          "ts": "2026-12-20T22:00:00Z",
+          "rxBytesPerSec": 443885.5,
+          "txBytesPerSec": 85211.5
+        },
+        {
+          "ts": "2026-12-20T23:00:00Z",
+          "rxBytesPerSec": 390260.6,
+          "txBytesPerSec": 91315.3
+        },
+        {
+          "ts": "2026-12-21T00:00:00Z",
+          "rxBytesPerSec": 346693.9,
+          "txBytesPerSec": 95271.1
+        },
+        {
+          "ts": "2026-12-21T01:00:00Z",
+          "rxBytesPerSec": 407197.0,
+          "txBytesPerSec": 96599.2
+        },
+        {
+          "ts": "2026-12-21T02:00:00Z",
+          "rxBytesPerSec": 456696.4,
+          "txBytesPerSec": 95138.5
+        },
+        {
+          "ts": "2026-12-21T03:00:00Z",
+          "rxBytesPerSec": 487377.3,
+          "txBytesPerSec": 91066.2
+        },
+        {
+          "ts": "2026-12-21T04:00:00Z",
+          "rxBytesPerSec": 494395.9,
+          "txBytesPerSec": 84876.0
+        },
+        {
+          "ts": "2026-12-21T05:00:00Z",
+          "rxBytesPerSec": 476644.1,
+          "txBytesPerSec": 77318.6
+        },
+        {
+          "ts": "2026-12-21T06:00:00Z",
+          "rxBytesPerSec": 436924.5,
+          "txBytesPerSec": 77889.8
+        },
+        {
+          "ts": "2026-12-21T07:00:00Z",
+          "rxBytesPerSec": 381507.9,
+          "txBytesPerSec": 85378.0
+        },
+        {
+          "ts": "2026-12-21T08:00:00Z",
+          "rxBytesPerSec": 355856.5,
+          "txBytesPerSec": 91438.0
+        },
+        {
+          "ts": "2026-12-21T09:00:00Z",
+          "rxBytesPerSec": 415322.9,
+          "txBytesPerSec": 95335.1
+        },
+        {
+          "ts": "2026-12-21T10:00:00Z",
+          "rxBytesPerSec": 462502.7,
+          "txBytesPerSec": 96596.7
+        },
+        {
+          "ts": "2026-12-21T11:00:00Z",
+          "rxBytesPerSec": 489947.3,
+          "txBytesPerSec": 95069.9
+        },
+        {
+          "ts": "2026-12-21T12:00:00Z",
+          "rxBytesPerSec": 493323.9,
+          "txBytesPerSec": 90939.8
+        },
+        {
+          "ts": "2026-12-21T13:00:00Z",
+          "rxBytesPerSec": 472099.3,
+          "txBytesPerSec": 84707.1
+        },
+        {
+          "ts": "2026-12-21T14:00:00Z",
+          "rxBytesPerSec": 429624.5,
+          "txBytesPerSec": 77127.6
+        },
+        {
+          "ts": "2026-12-21T15:00:00Z",
+          "rxBytesPerSec": 372605.2,
+          "txBytesPerSec": 78079.6
+        }
+      ]
+    }
+  },
+  "summary": {
+    "hostsTotal": 13,
+    "hostsOnline": 7,
+    "hostsSeenRecently": 6,
+    "hostsUnknown": 0,
+    "hostsOffline": 0,
+    "hostsAttention": 2,
+    "dnsRecordsTotal": 20,
+    "dnsDiffCount": 2,
+    "routesTotal": 3,
+    "incidentsCount": 2,
+    "resolversHealthy": 2,
+    "resolversTotal": 2,
+    "overallStatus": "attention"
+  }
+}

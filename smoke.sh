@@ -121,7 +121,8 @@ print("state is outside the plugin tree")
 PY_STATE
 
 echo "== required marketplace files"
-for f in manifest.json LICENSE README.md preview.png Panel.qml; do
+ENTRY_POINT="$(python3 -c 'import json; d=json.load(open("manifest.json")); print(d["entryPoints"]["barWidget"])')"
+for f in manifest.json LICENSE README.md preview.png "$ENTRY_POINT"; do
   [[ -f $f ]] || { echo "missing $f"; exit 1; }
 done
 # no symlinks in plugin tree (marketplace rule)

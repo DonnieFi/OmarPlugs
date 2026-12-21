@@ -117,6 +117,8 @@ Item {
                 color: chipMouse.containsMouse
                     ? theme.hoverFill
                     : (isSelected ? theme.selectedFill : "transparent")
+                border.width: isSelected ? 1 : 0
+                border.color: isSelected ? theme.statusUp : "transparent"
 
                 Behavior on color {
                     ColorAnimation {

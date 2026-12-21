@@ -214,7 +214,14 @@ Item {
                             selectedResolverId: root.navigation.selectedKind === "resolver" ? root.navigation.selectedId : ""
                             fontFamily: keyCatcher.contentFontFamily
                             onResolverSelected: function(resolverId) {
-                                root.navigation.inspectInAtlas(resolverId, "resolver")
+                                if (root.navigation.activeView === "atlas"
+                                        && root.navigation.inspectorOpen
+                                        && root.navigation.selectedKind === "resolver"
+                                        && root.navigation.selectedId === resolverId) {
+                                    root.navigation.select("", "", false)
+                                } else {
+                                    root.navigation.inspectInAtlas(resolverId, "resolver")
+                                }
                             }
                             onDiscrepanciesSelected: root.navigation.openDiscrepancies()
                         }

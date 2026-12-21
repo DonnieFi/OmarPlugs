@@ -42,6 +42,7 @@ Item {
 
     readonly property color activeColor: {
         if (root.selected) {
+            if (normalizedStatus === "reachable") return theme.upOnSelected
             if (normalizedStatus === "down") return theme.downOnSelected
             if (normalizedStatus === "degraded" || normalizedStatus === "drift") return theme.cautionOnSelected
             if (normalizedStatus === "new") return theme.accentOnSelected

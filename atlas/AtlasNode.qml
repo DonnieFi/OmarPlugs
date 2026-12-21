@@ -11,18 +11,20 @@ Rectangle {
     required property string family
     required property bool selected
     required property bool dimmed
+    required property bool traced
     required property string status
     signal invoked()
     readonly property bool hovered: hover.hovered
     readonly property bool isCore: node.band === 1
     readonly property bool isSlot: node.kind === "external-slot"
     readonly property bool isTail: node.band === 3
+    readonly property bool isHealthy: status === "reachable" || status === "up" || status === "ok"
 
     x: node.x
     y: node.y
     width: node.width
     height: node.height
-    radius: isTail ? height / 2 : Commons.Style.cornerRadius
+    radius: isTail ? height / 2 : Commons.Style.cornerRadius + 2
     activeFocusOnTab: true
     Accessible.role: Accessible.Button
     Accessible.name: node.title + " " + node.detail
@@ -33,34 +35,38 @@ Rectangle {
 
     color: selected ? theme.selectedFill
         : hovered ? theme.hoverFill
+        : traced ? Commons.Util.alpha(theme.statusUp, 0.08)
         : isSlot ? "transparent"
         : dimmed ? "transparent"
         : theme.subtleSurface
-    border.width: activeFocus ? 2 : 1
-    border.color: activeFocus || selected ? theme.accentOnSelected
+    border.width: activeFocus ? 2 : (selected || hovered || traced ? 1.5 : 1)
+    border.color: activeFocus || selected ? theme.statusUp
+        : hovered || traced ? Commons.Util.alpha(theme.statusUp, 0.72)
         : isSlot ? Commons.Util.alpha(theme.secondary, 0.45)
         : dimmed ? Commons.Util.alpha(theme.rule, 0.35)
+        : isHealthy ? Commons.Util.alpha(theme.statusUp, 0.36)
         : isCore ? Commons.Util.alpha(theme.ink, 0.28)
         : theme.rule
 
     Behavior on opacity {
         NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
     }
-    opacity: dimmed && !selected && !hovered ? 0.38 : 1.0
+    opacity: dimmed && !selected && !hovered ? 0.34 : 1.0
 
-    // Quiet tectonic top accent rule on core infrastructure & external nodes.
+    // Quiet emerald/semantic tectonic accent edge on healthy, core, and traced nodes.
     Rectangle {
-        visible: (card.isCore || card.node.kind === "external") && !card.dimmed
+        visible: !card.isTail && !card.isSlot && !card.dimmed && (card.isCore || card.node.kind === "external" || card.isHealthy || card.traced)
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.leftMargin: 1
-        anchors.rightMargin: 1
+        anchors.leftMargin: 3
+        anchors.rightMargin: 3
         height: 2
         radius: 1
-        color: card.selected ? card.theme.accentOnSelected
+        color: card.selected || card.traced ? card.theme.statusUp
             : card.status === "down" ? card.theme.statusDown
             : card.status === "drift" || card.status === "degraded" ? card.theme.statusCaution
+            : card.isHealthy ? Commons.Util.alpha(card.theme.statusUp, 0.58)
             : card.node.kind === "external" ? card.theme.accentText
             : Commons.Util.alpha(card.theme.ink, 0.28)
     }
@@ -75,6 +81,7 @@ Rectangle {
         anchors.leftMargin: 12
         anchors.verticalCenter: parent.verticalCenter
         selected: card.selected
+        size: card.isCore ? 9 : 8
         strings: card.strings
         status: card.status
     }
@@ -125,6 +132,7 @@ Rectangle {
         font.bold: card.isTail || card.isSlot
         color: card.isSlot ? card.theme.accentText
             : card.selected ? card.theme.secondaryOnSelected
+            : card.isHealthy ? card.theme.statusUp
             : card.theme.secondary
     }
 }

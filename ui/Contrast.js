@@ -149,6 +149,7 @@ function buildPalette(paperValue, inkValue, accentValue, selectedFillValue) {
     // light themes (White, Lupine, Rosé Pine, Catppuccin Latte).
     const hairlineStart = compositeOver(withAlpha(ink, isLight ? 0.16 : 0.14), paper)
 
+    const upBase = isLight ? "#15803d" : "#72e0a8"
     const cautionBase = isLight ? "#9a6700" : "#d29922"
     const downBase = isLight ? "#c62828" : "#f05252"
 
@@ -158,9 +159,11 @@ function buildPalette(paperValue, inkValue, accentValue, selectedFillValue) {
         hairline: ensureContrast(hairlineStart, paper, ink, 1.35),
         secondary: ensureContrast(secondaryStart, paper, ink, 4.5),
         secondaryOnSelected: ensureContrast(secondaryStart, selectedSurface, ink, 4.5),
+        upOnSelected: ensureContrast(upBase, selectedSurface, ink, 4.5),
         cautionOnSelected: ensureContrast(cautionBase, selectedSurface, ink, 4.5),
         downOnSelected: ensureContrast(downBase, selectedSurface, ink, 4.5),
         subtle: ensureContrast(subtleStart, paper, ink, 4.5),
+        statusUp: ensureContrast(upBase, paper, ink, 4.5),
         statusCaution: ensureContrast(cautionBase, paper, ink, 4.5),
         statusDown: ensureContrast(downBase, paper, ink, 4.5),
         accentText: ensureContrast(accent, paper, ink, 4.5),

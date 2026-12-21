@@ -30,7 +30,7 @@ Item {
     property real flowPhase: 0
 
     // Derive rail visibility from navigation state (not root.current/plan) to
-    // avoid binding loops: availableCanvasWidth -> plan -> current -> inspecting.
+    // prevent a binding cycle between availableCanvasWidth, plan, and current.
     readonly property bool railOpen: navigation.inspectorOpen
         && navigation.selectedId !== ""
         && navigation.selectedKind !== "group"
@@ -49,15 +49,15 @@ Item {
     onVisibleChanged: if (!visible) hoveredId = ""
     onCurrentChanged: if (rail) rail.contentY = 0
 
-    // Quiet architectural pulse timer — runs ONLY while the panel is open and
+    // Quiet flowing-water pulse timer — runs ONLY while the panel is open and
     // visible (zero background CPU when closed, no infinite loops).
     Timer {
         id: flowTimer
-        interval: 60
+        interval: 45
         repeat: true
         running: root.visible && root.panelOpen && !root.empty
         onTriggered: {
-            root.flowPhase = (root.flowPhase + 0.8) % 16
+            root.flowPhase = (root.flowPhase + 0.9) % 20
         }
     }
 
@@ -293,30 +293,49 @@ Item {
 
             Shape {
                 anchors.fill: parent
-                // Base orthogonal structural hairlines.
+                antialiasing: true
+                preferredRendererType: Shape.CurveRenderer
+                // Calm curved river bed for all routes (soft emerald tint when idle).
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: root.traceId ? Commons.Util.alpha(theme.rule, 0.45) : Commons.Util.alpha(theme.ink, 0.24)
-                    strokeWidth: 1 / root.zoom
+                    strokeColor: root.traceId
+                        ? Commons.Util.alpha(theme.rule, 0.45)
+                        : Commons.Util.alpha(theme.statusUp, 0.30)
+                    strokeWidth: 1.5 / root.zoom
+                    capStyle: ShapePath.RoundCap
+                    joinStyle: ShapePath.RoundJoin
                     PathSvg { path: root.lines.map(l => l.path).join(" ") }
                 }
-                // Quiet architectural flow pulse along healthy routes (single stroke, zero glow).
+                // Flowing luminous emerald water droplets along calm background routes.
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: root.traceId ? "transparent" : Commons.Util.alpha(theme.accentText, 0.34)
-                    strokeWidth: 1.5 / root.zoom
+                    strokeColor: root.traceId ? "transparent" : Commons.Util.alpha(theme.statusUp, 0.65)
+                    strokeWidth: 2.0 / root.zoom
                     strokeStyle: ShapePath.DashLine
-                    dashPattern: [5, 11]
+                    capStyle: ShapePath.RoundCap
+                    joinStyle: ShapePath.RoundJoin
+                    dashPattern: [7, 13]
                     dashOffset: -root.flowPhase
                     PathSvg { path: root.lines.map(l => l.path).join(" ") }
                 }
-                // Living Architectural Trace highlight along selected/hovered path.
+                // Living Architectural Trace: solid crisp emerald-mint curved river.
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: theme.accentText
-                    strokeWidth: 2 / root.zoom
+                    strokeColor: theme.statusUp
+                    strokeWidth: 2.6 / root.zoom
+                    capStyle: ShapePath.RoundCap
+                    joinStyle: ShapePath.RoundJoin
+                    PathSvg { path: root.trace.path }
+                }
+                // Living Architectural Trace: bright flowing water highlights riding the river.
+                ShapePath {
+                    fillColor: "transparent"
+                    strokeColor: Commons.Util.alpha(theme.ink, 0.78)
+                    strokeWidth: 2.0 / root.zoom
                     strokeStyle: ShapePath.DashLine
-                    dashPattern: [8, 8]
+                    capStyle: ShapePath.RoundCap
+                    joinStyle: ShapePath.RoundJoin
+                    dashPattern: [6, 14]
                     dashOffset: -root.flowPhase * 1.4
                     PathSvg { path: root.trace.path }
                 }
@@ -332,6 +351,7 @@ Item {
                     family: root.fontFamily
                     strings: root.strings
                     selected: root.current === node
+                    traced: root.traceId !== "" && Boolean(root.trace.active[node.id])
                     dimmed: root.traceId !== "" && !root.trace.active[node.id]
                     status: node.kind === "resolver" && instrument.paused ? "down"
                         : node.kind === "resolver" && root.diffs.length ? "drift"
@@ -380,10 +400,28 @@ Item {
             id: details
             width: rail.width
             spacing: theme.spacingMd
-            Ui.PanelSectionHeader {
-                text: root.strings.t("atlas.inspectorHeading", "INSPECTOR")
-                foreground: theme.ink
-                fontFamily: root.fontFamily
+            Item {
+                width: rail.width
+                height: Math.max(inspectorHeader.implicitHeight, closeRailBtn.implicitHeight)
+                Ui.PanelSectionHeader {
+                    id: inspectorHeader
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.strings.t("atlas.inspectorHeading", "INSPECTOR")
+                    foreground: theme.ink
+                    fontFamily: root.fontFamily
+                }
+                Ui.Button {
+                    id: closeRailBtn
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.strings.t("action.close", "Close")
+                    foreground: theme.secondary
+                    accent: theme.accent
+                    fontFamily: root.fontFamily
+                    fontSize: theme.fontCaption
+                    onClicked: root.navigation.select("", "", false)
+                }
             }
             Repeater {
                 model: root.inspecting && root.navigation.selectedKind === "host" && root.store.hostById(root.navigation.selectedId)
@@ -399,23 +437,29 @@ Item {
                     active: root.panelOpen && rail.visible
                 }
             }
+            Inspector.ResolverInspectorCard {
+                visible: root.inspecting && root.current !== null && root.current.kind === "resolver"
+                width: rail.width
+                store: root.store
+                bridge: root.bridge
+                strings: root.strings
+                diffs: root.diffs
+                selectedResolverId: root.navigation.selectedKind === "resolver" ? root.navigation.selectedId : ""
+                verdict: instrument.verdict
+                paused: instrument.paused
+                fontFamily: root.fontFamily
+                onOpenSourcesRequested: root.navigation.setView("sources")
+                onOpenLedgerRequested: root.navigation.setView("ledger")
+            }
             Text {
                 width: rail.width
                 wrapMode: Text.WrapAnywhere
-                visible: root.current !== null && !root.store.hostById(root.navigation.selectedId)
+                visible: root.current !== null && root.current.kind !== "resolver" && !root.store.hostById(root.navigation.selectedId)
                 text: root.current ? root.current.title + "\n" + root.current.detail : ""
                 textFormat: Text.PlainText
                 color: theme.ink
                 font.family: root.fontFamily
                 font.pixelSize: theme.fontBody
-            }
-            Repeater {
-                model: root.inspecting && root.current && root.current.kind === "resolver" && !instrument.paused ? root.diffs : []
-                delegate: Inspector.DnsDiffCard {
-                    required property var modelData
-                    width: rail.width
-                    diff: modelData
-                }
             }
         }
     }

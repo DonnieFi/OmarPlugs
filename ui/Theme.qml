@@ -22,6 +22,7 @@ QtObject {
     // WCAG >= 4.5:1 against paper across all 24 themes.
     readonly property color secondary: _palette.secondary
     readonly property color secondaryOnSelected: _palette.secondaryOnSelected
+    readonly property color upOnSelected: _palette.upOnSelected
     readonly property color cautionOnSelected: _palette.cautionOnSelected
     readonly property color downOnSelected: _palette.downOnSelected
     readonly property color subtle: _palette.subtle
@@ -32,9 +33,10 @@ QtObject {
     readonly property color rule: _palette.hairline
     readonly property color subtleSurface: Commons.Util.alpha(ink, isLight ? 0.04 : 0.05)
 
-    // Luminance-adapted fixed semantic palette: healthy recedes to neutral ink;
-    // caution/down preserve amber/red hue while guaranteeing >= 4.5:1 contrast.
-    readonly property color statusUp: ink
+    // Luminance-adapted fixed semantic palette: calm emerald-mint for healthy
+    // online hosts, warm amber for caution/drift, coral-red for down — all
+    // guaranteed >= 4.5:1 contrast across all 24 Omarchy dark & light themes.
+    readonly property color statusUp: _palette.statusUp
     readonly property color statusObserved: secondary
     readonly property color statusNew: accentText
     readonly property color statusCaution: _palette.statusCaution

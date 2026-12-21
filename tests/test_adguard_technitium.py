@@ -15,9 +15,11 @@ from collectors.adguard import (
     AdGuardHomeProvider,
     load_adguard_secret,
     parse_adguard_dhcp_status,
+    parse_adguard_rewrite_settings,
     parse_adguard_rewrites,
     parse_adguard_status,
 )
+from collectors.dns_health import compute_dns_diffs
 from collectors.pihole_v6 import TlsTrust
 from collectors.providers import (
     DhcpLeaseObservation,
@@ -81,7 +83,8 @@ class TestAdGuardHomeProvider(unittest.TestCase):
         self.assertEqual(by_owner[("alias.lan", "CNAME")].value, "nas.lan")
         self.assertTrue(by_owner[("alias.lan", "CNAME")].enabled)
         self.assertEqual(by_owner[("*.lan", "A")].value, "192.168.1.10")
-        self.assertNotIn(("blocked.lan", "A"), by_owner)
+        # Literal "A"/"AAAA" are upstream-resolution exceptions, retained as markers.
+        self.assertEqual(by_owner[("blocked.lan", "A")].value, "A")
 
         st = parse_adguard_status(
             {
@@ -186,6 +189,130 @@ class TestAdGuardHomeProvider(unittest.TestCase):
             # Snapshot v3 compatibility
             snap = build_snapshot_v3([batch])
             self.assertEqual(validate_snapshot_v3(snap), [])
+
+    def test_adguard_rewrite_exceptions_global_disable_and_failed_endpoint_pause(self) -> None:
+        # Literal "A" exact exception blocks wildcard fallback and yields no local answer.
+        recs = parse_adguard_rewrites(
+            [
+                {"domain": "*.lan", "answer": "192.168.1.10", "enabled": True},
+                {"domain": "special.lan", "answer": "A", "enabled": True},
+            ],
+            source_id="adguard:agh1",
+            observed_at="2026-12-21T15:00:00Z",
+        )
+        report = compute_dns_diffs(
+            [r.to_dict() for r in recs]
+            + [
+                {"owner": "*.lan", "type": "A", "value": "192.168.1.10", "sourceId": "other:s"},
+            ],
+            [
+                {"id": "resolver:192.168.1.5", "name": "agh", "address": "192.168.1.5", "sourceId": "adguard:agh1", "status": "ok"},
+                {"id": "resolver:192.168.1.6", "name": "other", "address": "192.168.1.6", "sourceId": "other:s", "status": "ok"},
+            ],
+            None,
+            {"adguard:agh1": "ok", "other:s": "ok"},
+        )
+        by_owner = {d["owner"]: d for d in report.diffs}
+        self.assertIn("special.lan", by_owner)
+        self.assertEqual(by_owner["special.lan"]["kind"], "effective_drift")
+        self.assertEqual(
+            by_owner["special.lan"]["resolvers"]["resolver:192.168.1.5"]["answers"], []
+        )
+        self.assertEqual(parse_adguard_rewrite_settings({"enabled": False}), {"enabled": False})
+        with self.assertRaises(ValueError):
+            parse_adguard_rewrite_settings({})
+
+        # Global rewrite disablement disables every rewrite record.
+        def transport(method, url, headers, body, trust, timeout_s, max_bytes):
+            path = urlparse(url).path
+            if path == "/control/status":
+                return 200, {}, json.dumps({"version": "v0", "running": True, "protection_enabled": True, "dns_port": 53}).encode(), trust
+            if path == "/control/rewrite/list":
+                return 200, {}, json.dumps([{"domain": "*.lan", "answer": "192.168.1.10", "enabled": True}]).encode(), trust
+            if path == "/control/dhcp/status":
+                return 200, {}, json.dumps({"enabled": False, "leases": [], "static_leases": []}).encode(), trust
+            if path == "/control/rewrite/settings":
+                return 200, {}, json.dumps({"enabled": False}).encode(), trust
+            return 404, {}, b"", trust
+
+        batch = AdGuardHomeProvider(
+            AdGuardConfig(instance_id="agh1", url="https://192.168.1.5"),
+            username="admin",
+            password="pw",
+            transport=transport,
+        ).collect()
+        self.assertEqual(batch.status, "ok")
+        self.assertFalse(batch.metadata["rewriteSettings"]["enabled"])
+        recs_out = [o for o in batch.observations if isinstance(o, DnsRecordObservation)]
+        self.assertTrue(recs_out and all(not r.enabled for r in recs_out))
+
+        # Failed rewrite endpoint marks coverage incomplete and pauses comparison.
+        def failing_transport(method, url, headers, body, trust, timeout_s, max_bytes):
+            path = urlparse(url).path
+            if path == "/control/rewrite/list":
+                return 500, {}, b"boom", trust
+            if path == "/control/status":
+                return 200, {}, json.dumps({"version": "v0", "running": True, "protection_enabled": True, "dns_port": 53}).encode(), trust
+            if path == "/control/dhcp/status":
+                return 200, {}, json.dumps({"enabled": False, "leases": [], "static_leases": []}).encode(), trust
+            if path == "/control/rewrite/settings":
+                return 200, {}, json.dumps({"enabled": True}).encode(), trust
+            return 404, {}, b"", trust
+
+        failed = AdGuardHomeProvider(
+            AdGuardConfig(instance_id="agh1", url="https://192.168.1.5"),
+            username="admin",
+            password="pw",
+            transport=failing_transport,
+        ).collect()
+        self.assertEqual(failed.status, "partial")
+        self.assertFalse(failed.metadata["dnsRecordCoverage"]["complete"])
+        adg_resolver = next(o for o in failed.observations if isinstance(o, ResolverStatusObservation))
+        report2 = compute_dns_diffs(
+            [{"owner": "nas.lan", "type": "A", "value": "192.168.1.20", "sourceId": "other:s"}],
+            [
+                adg_resolver,
+                {"id": "resolver:192.168.1.6", "name": "other", "address": "192.168.1.6", "sourceId": "other:s", "status": "ok"},
+            ],
+            None,
+            [failed, {"sourceId": "other:s", "status": "ok"}],
+        )
+        self.assertTrue(report2.paused)
+        self.assertEqual(report2.diffs, [])
+
+    def test_adguard_redacts_short_secret_and_malformed_success_is_not_ok(self) -> None:
+        secret = "ag7"
+
+        def leak(method, url, headers, body, trust, timeout_s, max_bytes):
+            raise OSError(f"failed with {secret}")
+
+        provider = AdGuardHomeProvider(
+            AdGuardConfig(instance_id="agh1", url="https://192.168.1.5"),
+            username="admin",
+            password=secret,
+            transport=leak,
+        )
+        probe = provider.probe()
+        self.assertNotIn(secret, json.dumps(probe))
+        batch = provider.collect()
+        self.assertEqual(batch.status, "unreachable")
+        self.assertNotIn(secret, json.dumps(batch.to_dict()))
+        snap = build_snapshot_v3([batch])
+        self.assertNotIn(secret, json.dumps(snap))
+
+        def malformed(method, url, headers, body, trust, timeout_s, max_bytes):
+            path = urlparse(url).path
+            if path == "/control/status":
+                return 302, {"location": "http://elsewhere"}, b"", trust
+            return 200, {}, b"{}", trust
+
+        bad = AdGuardHomeProvider(
+            AdGuardConfig(instance_id="agh1", url="https://192.168.1.5"),
+            username="admin",
+            password="pw",
+            transport=malformed,
+        ).collect()
+        self.assertNotEqual(bad.status, "ok")
 
 
 class TestTechnitiumDnsProvider(unittest.TestCase):
@@ -350,6 +477,101 @@ class TestTechnitiumDnsProvider(unittest.TestCase):
 
             snap = build_snapshot_v3([batch])
             self.assertEqual(validate_snapshot_v3(snap), [])
+
+
+    def test_technitium_token_redaction_and_header_validation(self) -> None:
+        sentinel = "tok-s3cr3t-9988"
+
+        def echo_transport(method, url, headers, body, trust, timeout_s, max_bytes):
+            return 200, {}, json.dumps({
+                "status": "error",
+                "errorMessage": f"bad token {sentinel} echoed",
+            }).encode(), trust
+
+        cfg = TechnitiumConfig(instance_id="tdns1", url="https://192.168.1.9:53443")
+        provider = TechnitiumDnsProvider(cfg, token=sentinel, transport=echo_transport)
+        probe = provider.probe()
+        self.assertFalse(probe["available"])
+        self.assertNotIn(sentinel, json.dumps(probe))
+        batch = provider.collect()
+        self.assertEqual(batch.status, "unreachable")
+        self.assertNotIn(sentinel, json.dumps(batch.to_dict()))
+        snap = build_snapshot_v3([batch])
+        self.assertNotIn(sentinel, json.dumps(snap))
+        self.assertEqual(validate_snapshot_v3(snap), [])
+
+        short = "t1k"
+
+        def leak_transport(method, url, headers, body, trust, timeout_s, max_bytes):
+            raise OSError(f"transport failure echoing {short}")
+
+        leak_batch = TechnitiumDnsProvider(cfg, token=short, transport=leak_transport).collect()
+        self.assertEqual(leak_batch.status, "unreachable")
+        self.assertNotIn(short, json.dumps(leak_batch.to_dict()))
+
+        bad = TechnitiumDnsProvider(cfg, token="bad\nheader", transport=echo_transport).collect()
+        self.assertEqual(bad.status, "auth_failed")
+        self.assertNotIn("bad", bad.error or "")
+
+    def test_technitium_failed_zone_malformed_schema_and_pause(self) -> None:
+        def transport(method, url, headers, body, trust, timeout_s, max_bytes):
+            parsed = urlparse(url)
+            qs = parse_qs(parsed.query)
+            if parsed.path == "/api/zones/list":
+                return 200, {}, json.dumps({
+                    "status": "ok",
+                    "response": {"zones": [
+                        {"name": "lan", "type": "Primary", "internal": False, "disabled": False},
+                        {"name": "lab", "type": "Primary", "internal": False, "disabled": False},
+                    ]},
+                }).encode(), trust
+            if parsed.path == "/api/zones/records/get":
+                zone = (qs.get("zone") or [""])[0]
+                if zone == "lan":
+                    return 500, {}, b"zone failed", trust
+                return 200, {}, json.dumps({
+                    "status": "ok",
+                    "response": {
+                        "zone": {"name": "lab", "disabled": False},
+                        "records": [
+                            {"name": "nas.lab", "type": "A", "ttl": 300, "disabled": False, "rData": {"ipAddress": "192.168.1.20"}},
+                        ],
+                    },
+                }).encode(), trust
+            if parsed.path == "/api/dhcp/leases/list":
+                return 200, {}, json.dumps({"status": "ok", "response": {"leases": []}}).encode(), trust
+            return 404, {}, b"", trust
+
+        cfg = TechnitiumConfig(instance_id="tdns1", url="https://192.168.1.9:53443")
+        batch = TechnitiumDnsProvider(cfg, token="tok-ok", transport=transport).collect()
+        self.assertEqual(batch.status, "partial")
+        self.assertFalse(batch.metadata["dnsRecordCoverage"]["complete"])
+        self.assertEqual(batch.metadata["dnsRecordCoverage"]["failedZones"], ["lan"])
+        self.assertFalse(batch.metadata["zoneCoverage"]["lan"]["ok"])
+        self.assertTrue(batch.metadata["zoneCoverage"]["lab"]["ok"])
+        recs = [o for o in batch.observations if isinstance(o, DnsRecordObservation)]
+        self.assertTrue(any(r.owner == "nas.lab" for r in recs))
+
+        tech_resolver = next(o for o in batch.observations if isinstance(o, ResolverStatusObservation))
+        report = compute_dns_diffs(
+            [{"owner": "media.lan", "type": "A", "value": "192.168.1.176", "sourceId": "other:s"}],
+            [
+                tech_resolver,
+                {"id": "resolver:192.168.1.6", "name": "other", "address": "192.168.1.6", "sourceId": "other:s", "status": "ok"},
+            ],
+            None,
+            [batch, {"sourceId": "other:s", "status": "ok"}],
+        )
+        self.assertTrue(report.paused)
+        self.assertEqual(report.diffs, [])
+
+        def malformed(method, url, headers, body, trust, timeout_s, max_bytes):
+            return 200, {}, b"{}", trust
+
+        bad_probe = TechnitiumDnsProvider(cfg, token="tok-ok", transport=malformed).probe()
+        self.assertFalse(bad_probe["available"])
+        bad_batch = TechnitiumDnsProvider(cfg, token="tok-ok", transport=malformed).collect()
+        self.assertEqual(bad_batch.status, "unreachable")
 
 
 if __name__ == "__main__":

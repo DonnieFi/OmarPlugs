@@ -23,10 +23,11 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import ssl
 import urllib.error
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -46,10 +47,13 @@ from collectors.pihole_v6 import (
     _default_transport,
     epoch_to_iso,
     load_private_secrets_json,
+    DEFAULT_BACKOFF_MAX_S,
     parse_retry_after,
     redact_secrets,
     resolve_tls_trust,
+    resolver_id_for,
     tls_origin,
+    validate_http_header_value,
     validate_provider_url,
 )
 from collectors.providers import (
@@ -133,7 +137,7 @@ class AdGuardConfig:
     source_id: str | None = None
     ca_file: str | None = None
     fingerprint: str | None = None
-    tofu: bool = True
+    tofu: bool = False
     secrets_path: Path | None = None
     tls_pin_path: Path | None = None
     timeout_s: float = DEFAULT_TIMEOUT_S
@@ -157,13 +161,26 @@ def _expand_domain(name: str, default_domain: str | None) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def parse_adguard_rewrite_settings(payload: Any) -> dict[str, Any]:
+    """Parse ``GET /control/rewrite/settings`` (global rewrite enablement)."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+        raise ValueError("invalid AdGuard rewrite settings payload")
+    return {"enabled": bool(payload["enabled"])}
+
+
 def parse_adguard_rewrites(
     payload: Any,
     *,
     source_id: str,
     observed_at: str,
+    rewrites_enabled: bool = True,
 ) -> list[DnsRecordObservation]:
-    """Parse ``GET /control/rewrite/list`` inferring A / AAAA / CNAME from ``answer``."""
+    """Parse ``GET /control/rewrite/list`` inferring A / AAAA / CNAME from ``answer``.
+
+    AdGuard Home uses literal ``"A"`` / ``"AAAA"`` answers as upstream-resolution
+    exceptions.  They are retained as marker records so an exact exception blocks
+    an otherwise applicable wildcard without producing a local address answer.
+    """
     if not isinstance(payload, list):
         return []
     out: list[DnsRecordObservation] = []
@@ -175,25 +192,30 @@ def parse_adguard_rewrites(
         raw_answer = sanitize_plain_text(row.get("answer"))
         if not domain or not raw_answer:
             continue
-        # AdGuard Home uses literal "A" / "AAAA" as empty-answer filter markers.
-        if raw_answer.upper() in ("A", "AAAA"):
-            continue
 
         enabled = bool(row["enabled"]) if "enabled" in row else True
-        nip = normalize_ip(raw_answer)
-        if nip is not None:
-            if nip.is_unspecified or nip.is_multicast:
-                continue
-            rtype = "A" if nip.family == "ipv4" else "AAAA"
-            value = nip.ip
-            scope = "overlay" if nip.scope == "overlay" else "lan"
-        else:
-            target = normalize_fqdn(raw_answer)
-            if not target:
-                continue
-            rtype = "CNAME"
-            value = target
+        if not rewrites_enabled:
+            enabled = False
+        marker = raw_answer.upper()
+        if marker in ("A", "AAAA"):
+            rtype = marker
+            value = marker  # marker semantics, not an IP literal
             scope = "lan"
+        else:
+            nip = normalize_ip(raw_answer)
+            if nip is not None:
+                if nip.is_unspecified or nip.is_multicast:
+                    continue
+                rtype = "A" if nip.family == "ipv4" else "AAAA"
+                value = nip.ip
+                scope = "overlay" if nip.scope == "overlay" else "lan"
+            else:
+                target = normalize_fqdn(raw_answer)
+                if not target:
+                    continue
+                rtype = "CNAME"
+                value = target
+                scope = "lan"
 
         key = (domain, rtype, value, enabled)
         if key in seen:
@@ -331,11 +353,13 @@ class AdGuardHomeProvider(DnsProvider):
 
     BASE_CAPABILITIES: tuple[str, ...] = (
         "dns_rewrites",
+        "rewrite_settings",
         "dhcp_leases",
         "dhcp_static_leases",
         "status",
         "blocking",
     )
+    _DNS_RECORD_ENDPOINTS: frozenset[str] = frozenset({"rewrites", "dhcp", "rewrite_settings"})
 
     def __init__(
         self,
@@ -352,16 +376,26 @@ class AdGuardHomeProvider(DnsProvider):
         self._explicit_username = username
         self._explicit_password = password
         self._transport = transport or _default_transport
+        if config.fingerprint is not None and str(config.fingerprint).strip():
+            from collectors.pihole_v6 import normalize_fingerprint
+
+            if not normalize_fingerprint(str(config.fingerprint)):
+                raise ValueError("invalid AdGuard Home TLS SHA-256 fingerprint")
+        if int(config.max_response_bytes) <= 0:
+            raise ValueError("max_response_bytes must be positive")
+        if not math.isfinite(float(config.timeout_s)) or float(config.timeout_s) <= 0:
+            raise ValueError("timeout_s must be positive and finite")
 
         base_url, is_http, http_warning = validate_provider_url(config.url, allow_local_http=True)
         self._base_url = base_url
         self._is_plaintext_http = is_http
         self._warnings: list[str] = [http_warning] if http_warning else []
+        self._tofu_pinned_at: str | None = None
 
         parsed_host = urllib.parse.urlparse(base_url).hostname or ""
         nip = normalize_ip(config.resolver_ip) if config.resolver_ip else normalize_ip(parsed_host)
         self._resolver_address = nip.ip if nip else (parsed_host or self._instance_id)
-        self._resolver_id = f"resolver:{self._resolver_address}"
+        self._resolver_id = resolver_id_for(self._resolver_address, int(config.dns_port))
 
         pin_path = config.tls_pin_path if config.tls_pin_path is not None else adguard_tls_pin_path()
         self._trust: TlsTrust | None = (
@@ -390,6 +424,9 @@ class AdGuardHomeProvider(DnsProvider):
             return (*self.BASE_CAPABILITIES, "plaintext_http_warning")
         return self.BASE_CAPABILITIES
 
+    def _static_redactions(self) -> list[str]:
+        return [s for s in (self._explicit_username, self._explicit_password) if s]
+
     def _auth_header_and_secrets(self) -> tuple[dict[str, str], list[str]]:
         if self._explicit_username is not None and self._explicit_password is not None:
             user, pw = self._explicit_username, self._explicit_password
@@ -403,11 +440,19 @@ class AdGuardHomeProvider(DnsProvider):
         if not user or pw is None:
             return {}, []
         token = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
-        return {"Authorization": f"Basic {token}"}, [pw, token]
+        header_value = validate_http_header_value(f"Basic {token}", "AdGuard Authorization header")
+        return {"Authorization": header_value}, [user, pw, token, header_value]
 
-    def _get_json(self, path: str, auth_headers: dict[str, str], secrets_to_redact: list[str]) -> tuple[int, dict[str, str], Any]:
+    def _get_json(
+        self,
+        path: str,
+        auth_headers: dict[str, str],
+        secrets_to_redact: list[str],
+    ) -> tuple[int, dict[str, str], Any]:
         url = f"{self._base_url}{path}"
         headers = {"Accept": "application/json", **auth_headers}
+        for hk, hv in headers.items():
+            validate_http_header_value(str(hv), f"HTTP header {hk}")
         try:
             code, resp_headers, body, new_trust = self._transport(
                 "GET",
@@ -419,7 +464,12 @@ class AdGuardHomeProvider(DnsProvider):
                 self._config.max_response_bytes,
             )
             self._trust = new_trust
-        except (ssl.SSLError, urllib.error.URLError, OSError, TimeoutError, RuntimeError) as exc:
+            if new_trust is not None and new_trust.pinned_at and not self._tofu_pinned_at:
+                self._tofu_pinned_at = new_trust.pinned_at
+                note = f"TOFU TLS pin captured at {new_trust.pinned_at}"
+                if note not in self._warnings:
+                    self._warnings.append(note)
+        except (ssl.SSLError, urllib.error.URLError, OSError, TimeoutError, RuntimeError, ValueError) as exc:
             raise ConnectionError(redact_secrets(f"{type(exc).__name__}: {exc}", secrets_to_redact)) from exc
 
         payload: Any = None
@@ -428,25 +478,35 @@ class AdGuardHomeProvider(DnsProvider):
                 payload = json.loads(body.decode("utf-8", errors="replace"))
             except ValueError as exc:
                 if code < 400:
-                    raise ValueError(f"invalid JSON from AdGuard {path}: {exc}") from exc
+                    raise ValueError(f"invalid JSON from AdGuard {path}") from exc
         return code, resp_headers, payload
 
     def probe(self) -> dict[str, Any]:
         """Cheap read-only availability check via ``GET /control/status``."""
+        redactions = self._static_redactions()
         try:
-            auth_headers, redactions = self._auth_header_and_secrets()
+            auth_headers, more = self._auth_header_and_secrets()
+            redactions.extend(more)
             code, _hdrs, payload = self._get_json("/control/status", auth_headers, redactions)
             status_info = parse_adguard_status(payload) if code == 200 else {}
-            return {
+            version = (
+                redact_secrets(str(status_info.get("version") or ""), redactions) or None
+                if status_info.get("version")
+                else None
+            )
+            out = {
                 "sourceId": self.source_id,
                 "providerKind": self.provider_kind,
                 "available": code == 200,
                 "httpStatus": code,
-                "version": status_info.get("version"),
+                "version": version,
                 "blocking": status_info.get("blocking"),
                 "capabilities": list(self.capabilities),
                 "warnings": list(self._warnings),
             }
+            if self._tofu_pinned_at:
+                out["tlsPinnedAt"] = self._tofu_pinned_at
+            return out
         except Exception as exc:
             return {
                 "sourceId": self.source_id,
@@ -454,16 +514,18 @@ class AdGuardHomeProvider(DnsProvider):
                 "available": False,
                 "capabilities": list(self.capabilities),
                 "warnings": list(self._warnings),
-                "error": f"{type(exc).__name__}: {exc}"[:240],
+                "error": redact_secrets(f"{type(exc).__name__}: {exc}", redactions)[:240],
             }
 
     def collect(self) -> ObservationBatch:
         """Perform one read-only AdGuard Home collection pass."""
         started = utc_now_iso()
         warnings = list(self._warnings)
+        redactions = self._static_redactions()
 
         try:
-            auth_headers, redactions = self._auth_header_and_secrets()
+            auth_headers, more_redactions = self._auth_header_and_secrets()
+            redactions.extend(more_redactions)
         except (PermissionError, ValueError, OSError) as exc:
             finished = utc_now_iso()
             resolver_obs = ResolverStatusObservation(
@@ -477,6 +539,7 @@ class AdGuardHomeProvider(DnsProvider):
                 status="auth_failed",
                 provenance="observed",
             )
+            error_text = redact_secrets(f"AdGuard secrets error: {exc}", redactions)[:240]
             return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
@@ -484,31 +547,39 @@ class AdGuardHomeProvider(DnsProvider):
                 finished_at=finished,
                 status="auth_failed",
                 capabilities=self.capabilities,
-                error=f"AdGuard secrets error: {exc}"[:240],
+                error=error_text,
                 observations=(resolver_obs,),
-                metadata={"instanceId": self._instance_id, "url": self._base_url, "warnings": warnings},
+                metadata={
+                    "instanceId": self._instance_id,
+                    "url": self._base_url,
+                    "warnings": warnings,
+                    "dnsRecordCoverage": {"complete": False, "failedEndpoints": sorted(self._DNS_RECORD_ENDPOINTS), "validated": False},
+                },
             )
 
         endpoints = (
             ("status", "/control/status"),
             ("rewrites", "/control/rewrite/list"),
             ("dhcp", "/control/dhcp/status"),
+            ("rewrite_settings", "/control/rewrite/settings"),
         )
         payloads: dict[str, Any] = {}
         endpoint_errors: dict[str, str] = {}
         fatal_status: str | None = None
         fatal_error: str | None = None
         retry_after_s: float | None = None
+        rewrite_settings_supported = True
 
         for key, path in endpoints:
             try:
                 code, resp_headers, payload = self._get_json(path, auth_headers, redactions)
             except (ConnectionError, ValueError) as exc:
-                if not payloads:
+                sanitized = redact_secrets(str(exc), redactions)
+                if not payloads and key == "status":
                     fatal_status = "unreachable"
-                    fatal_error = str(exc)[:240]
+                    fatal_error = sanitized[:240]
                     break
-                endpoint_errors[key] = str(exc)[:200]
+                endpoint_errors[key] = sanitized[:200]
                 continue
 
             if code in (401, 403):
@@ -517,15 +588,42 @@ class AdGuardHomeProvider(DnsProvider):
                 break
             if code == 429:
                 fatal_status = "rate_limited"
-                retry_after_s = parse_retry_after(resp_headers.get("retry-after"))
+                parsed_retry = parse_retry_after(resp_headers.get("retry-after"))
+                retry_after_s = (
+                    min(DEFAULT_BACKOFF_MAX_S, max(0.0, parsed_retry))
+                    if parsed_retry is not None and math.isfinite(parsed_retry)
+                    else None
+                )
                 fatal_error = f"AdGuard Home rate limited on {path} (HTTP 429)"
                 break
-            if code >= 400:
-                if not payloads:
+            if key == "rewrite_settings" and code == 404:
+                rewrite_settings_supported = False
+                continue
+            if code != 200:
+                if not payloads and key == "status":
                     fatal_status = "unreachable"
                     fatal_error = f"AdGuard Home {path} returned HTTP {code}"
                     break
                 endpoint_errors[key] = f"HTTP {code}"
+                continue
+            if key == "status":
+                valid = isinstance(payload, dict) and any(
+                    k in payload for k in ("version", "running", "protection_enabled", "dns_port", "dns_addresses")
+                )
+            elif key == "rewrites":
+                valid = isinstance(payload, list)
+            elif key == "dhcp":
+                valid = isinstance(payload, dict) and any(
+                    k in payload for k in ("enabled", "leases", "static_leases")
+                )
+            else:
+                try:
+                    parse_adguard_rewrite_settings(payload)
+                    valid = True
+                except ValueError:
+                    valid = False
+            if not valid:
+                endpoint_errors[key] = f"invalid AdGuard {key} response schema"
                 continue
             payloads[key] = payload
 
@@ -546,9 +644,17 @@ class AdGuardHomeProvider(DnsProvider):
                 "instanceId": self._instance_id,
                 "url": self._base_url,
                 "warnings": warnings,
+                "dnsRecordCoverage": {
+                    "complete": False,
+                    "failedEndpoints": sorted(self._DNS_RECORD_ENDPOINTS),
+                    "validated": False,
+                },
             }
             if retry_after_s is not None:
                 meta["retryAfterSec"] = round(retry_after_s, 1)
+            meta["warnings"] = list(self._warnings)
+            if self._tofu_pinned_at:
+                meta["tlsPinnedAt"] = self._tofu_pinned_at
             return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
@@ -556,7 +662,7 @@ class AdGuardHomeProvider(DnsProvider):
                 finished_at=finished,
                 status=fatal_status,
                 capabilities=self.capabilities,
-                error=fatal_error,
+                error=redact_secrets(fatal_error or fatal_status, redactions)[:240],
                 observations=(resolver_obs,),
                 metadata=meta,
             )
@@ -565,11 +671,16 @@ class AdGuardHomeProvider(DnsProvider):
         dns_record_count = 0
 
         status_info = parse_adguard_status(payloads.get("status"))
+        rewrite_settings: dict[str, Any] | None = None
+        if "rewrite_settings" in payloads:
+            rewrite_settings = parse_adguard_rewrite_settings(payloads["rewrite_settings"])
+        rewrites_enabled = True if rewrite_settings is None else bool(rewrite_settings.get("enabled"))
         if "rewrites" in payloads:
             recs = parse_adguard_rewrites(
                 payloads["rewrites"],
                 source_id=self.source_id,
                 observed_at=finished,
+                rewrites_enabled=rewrites_enabled,
             )
             observations.extend(recs)
             dns_record_count += len(recs)
@@ -589,9 +700,10 @@ class AdGuardHomeProvider(DnsProvider):
         batch_status = "partial" if (endpoint_errors or running is False) else "ok"
         resolver_status = "ok" if (running is not False and not endpoint_errors) else "partial"
         dns_port = status_info.get("dnsPort") or int(self._config.dns_port)
+        resolver_id = resolver_id_for(self._resolver_address, int(dns_port))
 
         resolver_obs = ResolverStatusObservation(
-            resolver_id=self._resolver_id,
+            resolver_id=resolver_id,
             address=self._resolver_address,
             source_id=self.source_id,
             observed_at=finished,
@@ -606,11 +718,43 @@ class AdGuardHomeProvider(DnsProvider):
         )
         observations.insert(0, resolver_obs)
 
+        failed_dns = [k for k in sorted(endpoint_errors) if k in self._DNS_RECORD_ENDPOINTS]
+        version_out = (
+            redact_secrets(str(status_info.get("version") or ""), redactions) or None
+            if status_info.get("version")
+            else None
+        )
         error_summary = (
-            "; ".join(f"{k}: {v}" for k, v in sorted(endpoint_errors.items()))[:240]
+            redact_secrets("; ".join(f"{k}: {v}" for k, v in sorted(endpoint_errors.items())), redactions)[:240]
             if endpoint_errors
             else None
         )
+        metadata: dict[str, Any] = {
+            "instanceId": self._instance_id,
+            "url": self._base_url,
+            "version": version_out,
+            "running": running,
+            "blocking": status_info.get("blocking"),
+            "rewriteSettings": rewrite_settings,
+            "rewriteSettingsSupported": rewrite_settings_supported,
+            "rewritesEnabled": rewrites_enabled,
+            "warnings": list(self._warnings),
+            "endpointErrors": endpoint_errors,
+            "capabilityCoverage": {
+                key: {
+                    "ok": key not in endpoint_errors and (key != "rewrite_settings" or rewrite_settings_supported),
+                    "error": endpoint_errors.get(key),
+                }
+                for key, _ in endpoints
+            },
+            "dnsRecordCoverage": {
+                "complete": not failed_dns,
+                "failedEndpoints": failed_dns,
+                "validated": True,
+            },
+        }
+        if self._tofu_pinned_at:
+            metadata["tlsPinnedAt"] = self._tofu_pinned_at
         return ObservationBatch(
             source_id=self.source_id,
             provider_kind=self.provider_kind,
@@ -620,13 +764,5 @@ class AdGuardHomeProvider(DnsProvider):
             capabilities=self.capabilities,
             error=error_summary,
             observations=tuple(observations),
-            metadata={
-                "instanceId": self._instance_id,
-                "url": self._base_url,
-                "version": status_info.get("version"),
-                "running": running,
-                "blocking": status_info.get("blocking"),
-                "warnings": warnings,
-                "endpointErrors": endpoint_errors,
-            },
+            metadata=metadata,
         )

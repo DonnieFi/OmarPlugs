@@ -21,6 +21,7 @@ Security:
 from __future__ import annotations
 
 import json
+import math
 import ssl
 import urllib.error
 import urllib.parse
@@ -37,6 +38,7 @@ from collectors.identity import (
     sanitize_plain_text,
 )
 from collectors.pihole_v6 import (
+    DEFAULT_BACKOFF_MAX_S,
     DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_TIMEOUT_S,
     TlsTrust,
@@ -44,10 +46,13 @@ from collectors.pihole_v6 import (
     _default_transport,
     epoch_to_iso,
     load_private_secrets_json,
+    normalize_fingerprint,
     parse_retry_after,
     redact_secrets,
     resolve_tls_trust,
+    resolver_id_for,
     tls_origin,
+    validate_http_header_value,
     validate_provider_url,
 )
 from collectors.providers import (
@@ -135,7 +140,7 @@ class TechnitiumConfig:
     zones: tuple[str, ...] = ()  # Optional explicit zone allowlist
     ca_file: str | None = None
     fingerprint: str | None = None
-    tofu: bool = True
+    tofu: bool = False
     secrets_path: Path | None = None
     tls_pin_path: Path | None = None
     timeout_s: float = DEFAULT_TIMEOUT_S
@@ -377,6 +382,7 @@ class TechnitiumDnsProvider(DnsProvider):
         "dhcp_leases",
         "dhcp_static_leases",
     )
+    _DNS_RECORD_ENDPOINTS: frozenset[str] = frozenset({"zone_records", "dhcp_leases"})
 
     def __init__(
         self,
@@ -391,16 +397,24 @@ class TechnitiumDnsProvider(DnsProvider):
         self._name = sanitize_plain_text(config.name) or self._instance_id
         self._explicit_token = token
         self._transport = transport or _default_transport
+        if config.fingerprint is not None and str(config.fingerprint).strip():
+            if not normalize_fingerprint(str(config.fingerprint)):
+                raise ValueError("invalid Technitium TLS SHA-256 fingerprint")
+        if int(config.max_response_bytes) <= 0:
+            raise ValueError("max_response_bytes must be positive")
+        if not math.isfinite(float(config.timeout_s)) or float(config.timeout_s) <= 0:
+            raise ValueError("timeout_s must be positive and finite")
 
         base_url, is_http, http_warning = validate_provider_url(config.url, allow_local_http=True)
         self._base_url = base_url
         self._is_plaintext_http = is_http
         self._warnings: list[str] = [http_warning] if http_warning else []
+        self._tofu_pinned_at: str | None = None
 
         parsed_host = urllib.parse.urlparse(base_url).hostname or ""
         nip = normalize_ip(config.resolver_ip) if config.resolver_ip else normalize_ip(parsed_host)
         self._resolver_address = nip.ip if nip else (parsed_host or self._instance_id)
-        self._resolver_id = f"resolver:{self._resolver_address}"
+        self._resolver_id = resolver_id_for(self._resolver_address, int(config.dns_port))
 
         pin_path = config.tls_pin_path if config.tls_pin_path is not None else technitium_tls_pin_path()
         self._trust: TlsTrust | None = (
@@ -429,6 +443,9 @@ class TechnitiumDnsProvider(DnsProvider):
             return (*self.BASE_CAPABILITIES, "plaintext_http_warning")
         return self.BASE_CAPABILITIES
 
+    def _static_redactions(self) -> list[str]:
+        return [self._explicit_token] if self._explicit_token else []
+
     def _bearer_headers(self) -> tuple[dict[str, str], list[str]]:
         tok = (
             self._explicit_token
@@ -442,7 +459,8 @@ class TechnitiumDnsProvider(DnsProvider):
         )
         if not tok:
             raise PermissionError("Technitium Bearer token not configured in private 0600 secrets file")
-        return {"Authorization": f"Bearer {tok}"}, [tok]
+        header_value = validate_http_header_value(f"Bearer {tok}", "Technitium Authorization header")
+        return {"Authorization": header_value}, [tok, header_value]
 
     def _get_api(
         self,
@@ -455,6 +473,8 @@ class TechnitiumDnsProvider(DnsProvider):
         full_path = f"{path}?{urllib.parse.urlencode(query)}" if query else path
         url = f"{self._base_url}{full_path}"
         headers = {"Accept": "application/json", **auth_headers}
+        for hk, hv in headers.items():
+            validate_http_header_value(str(hv), f"HTTP header {hk}")
         try:
             code, resp_headers, body, new_trust = self._transport(
                 "GET",
@@ -466,34 +486,68 @@ class TechnitiumDnsProvider(DnsProvider):
                 self._config.max_response_bytes,
             )
             self._trust = new_trust
-        except (ssl.SSLError, urllib.error.URLError, OSError, TimeoutError, RuntimeError) as exc:
+            if new_trust is not None and new_trust.pinned_at and not self._tofu_pinned_at:
+                self._tofu_pinned_at = new_trust.pinned_at
+                note = f"TOFU TLS pin captured at {new_trust.pinned_at}"
+                if note not in self._warnings:
+                    self._warnings.append(note)
+        except (ssl.SSLError, urllib.error.URLError, OSError, TimeoutError, RuntimeError, ValueError) as exc:
             raise ConnectionError(redact_secrets(f"{type(exc).__name__}: {exc}", redactions)) from exc
 
-        payload: Any = {}
+        payload: Any = None
         if body:
             try:
                 payload = json.loads(body.decode("utf-8", errors="replace"))
             except ValueError as exc:
                 if code < 400:
-                    raise ValueError(f"invalid JSON from Technitium {path}: {exc}") from exc
+                    raise ValueError(f"invalid JSON from Technitium {path}") from exc
         return code, resp_headers, payload
 
     @staticmethod
     def _envelope_error(payload: Any) -> tuple[str | None, str | None]:
-        """Inspect Technitium JSON envelope ``status`` (``ok`` | ``invalid-token`` | ``error``)."""
+        """Inspect Technitium JSON envelope ``status`` using local diagnostics only.
+
+        Arbitrary server-supplied ``errorMessage`` text is never copied into
+        probe results, batch errors, metadata, or Snapshot v3 coverage.
+        """
         if not isinstance(payload, dict):
-            return None, None
+            return "error", "invalid Technitium response envelope"
         st = sanitize_plain_text(payload.get("status")).lower()
-        if st in ("", "ok"):
+        if st == "ok":
             return None, None
+        if st == "":
+            return "error", "missing Technitium API status"
         if st == "invalid-token":
-            return "auth_failed", sanitize_plain_text(payload.get("errorMessage") or "invalid Technitium token")
-        return "error", sanitize_plain_text(payload.get("errorMessage") or f"Technitium API status: {st}")
+            return "auth_failed", "Technitium rejected Bearer token (invalid-token)"
+        return "error", "Technitium API returned an error status"
+
+    @staticmethod
+    def _zones_payload_valid(payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        response = payload.get("response")
+        return isinstance(response, dict) and isinstance(response.get("zones"), list)
+
+    @staticmethod
+    def _records_payload_valid(payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        response = payload.get("response")
+        return isinstance(response, dict) and isinstance(response.get("records"), list)
+
+    @staticmethod
+    def _leases_payload_valid(payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        response = payload.get("response")
+        return isinstance(response, dict) and isinstance(response.get("leases"), list)
 
     def probe(self) -> dict[str, Any]:
         """Read-only reachability probe via ``GET /api/zones/list``."""
+        redactions = self._static_redactions()
         try:
-            auth_headers, redactions = self._bearer_headers()
+            auth_headers, more_redactions = self._bearer_headers()
+            redactions.extend(more_redactions)
             code, _hdrs, payload = self._get_api(
                 "/api/zones/list",
                 query=None,
@@ -501,9 +555,15 @@ class TechnitiumDnsProvider(DnsProvider):
                 redactions=redactions,
             )
             env_kind, env_err = self._envelope_error(payload)
-            available = code == 200 and env_kind is None
+            schema_ok = self._zones_payload_valid(payload)
+            available = code == 200 and env_kind is None and schema_ok
             zones = parse_technitium_zones(payload, allowed_zones=self._config.zones) if available else []
-            return {
+            error: str | None = env_err
+            if code != 200 and env_kind is None:
+                error = f"Technitium /api/zones/list returned HTTP {code}"
+            elif code == 200 and env_kind is None and not schema_ok:
+                error = "invalid Technitium zones response schema"
+            out = {
                 "sourceId": self.source_id,
                 "providerKind": self.provider_kind,
                 "available": available,
@@ -511,8 +571,11 @@ class TechnitiumDnsProvider(DnsProvider):
                 "zoneCount": len(zones),
                 "capabilities": list(self.capabilities),
                 "warnings": list(self._warnings),
-                "error": env_err,
+                "error": error,
             }
+            if self._tofu_pinned_at:
+                out["tlsPinnedAt"] = self._tofu_pinned_at
+            return out
         except Exception as exc:
             return {
                 "sourceId": self.source_id,
@@ -520,15 +583,22 @@ class TechnitiumDnsProvider(DnsProvider):
                 "available": False,
                 "capabilities": list(self.capabilities),
                 "warnings": list(self._warnings),
-                "error": f"{type(exc).__name__}: {exc}"[:240],
+                "error": redact_secrets(f"{type(exc).__name__}: {exc}", redactions)[:240],
             }
 
     def collect(self) -> ObservationBatch:
         """Perform one read-only Technitium DNS collection pass."""
         started = utc_now_iso()
         warnings = list(self._warnings)
+        redactions = self._static_redactions()
 
-        def _fail_batch(status: str, err: str, *, retry_after: float | None = None) -> ObservationBatch:
+        def _fail_batch(
+            status: str,
+            err: str,
+            *,
+            retry_after: float | None = None,
+            extra_meta: dict[str, Any] | None = None,
+        ) -> ObservationBatch:
             finished = utc_now_iso()
             resolver_obs = ResolverStatusObservation(
                 resolver_id=self._resolver_id,
@@ -545,9 +615,16 @@ class TechnitiumDnsProvider(DnsProvider):
                 "instanceId": self._instance_id,
                 "url": self._base_url,
                 "warnings": warnings,
+                "dnsRecordCoverage": {
+                    "complete": False,
+                    "failedEndpoints": sorted(self._DNS_RECORD_ENDPOINTS),
+                    "validated": False,
+                },
             }
-            if retry_after is not None:
-                meta["retryAfterSec"] = round(retry_after, 1)
+            if retry_after is not None and math.isfinite(retry_after):
+                meta["retryAfterSec"] = round(min(DEFAULT_BACKOFF_MAX_S, max(0.0, retry_after)), 1)
+            if extra_meta:
+                meta.update(extra_meta)
             return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
@@ -555,13 +632,14 @@ class TechnitiumDnsProvider(DnsProvider):
                 finished_at=finished,
                 status=status,
                 capabilities=self.capabilities,
-                error=err[:240],
+                error=redact_secrets(str(err), redactions)[:240],
                 observations=(resolver_obs,),
                 metadata=meta,
             )
 
         try:
-            auth_headers, redactions = self._bearer_headers()
+            auth_headers, more_redactions = self._bearer_headers()
+            redactions.extend(more_redactions)
         except (PermissionError, ValueError, OSError) as exc:
             return _fail_batch("auth_failed", f"Technitium secrets error: {exc}")
 
@@ -584,18 +662,21 @@ class TechnitiumDnsProvider(DnsProvider):
                 "Technitium rate limited on /api/zones/list (HTTP 429)",
                 retry_after=parse_retry_after(resp_headers.get("retry-after")),
             )
-        if code >= 400:
+        if code != 200:
             return _fail_batch("unreachable", f"Technitium /api/zones/list returned HTTP {code}")
 
         env_kind, env_err = self._envelope_error(zones_payload)
         if env_kind == "auth_failed":
-            return _fail_batch("auth_failed", env_err or "Technitium invalid token")
+            return _fail_batch("auth_failed", env_err or "Technitium token rejected")
         if env_kind is not None:
             return _fail_batch("unreachable", env_err or "Technitium zone listing failed")
+        if not self._zones_payload_valid(zones_payload):
+            return _fail_batch("unreachable", "invalid Technitium zones response schema")
 
         zones = parse_technitium_zones(zones_payload, allowed_zones=self._config.zones)
         observations: list[Observation] = []
         endpoint_errors: dict[str, str] = {}
+        zone_coverage: dict[str, dict[str, Any]] = {}
         dns_record_count = 0
         finished = utc_now_iso()
 
@@ -610,26 +691,41 @@ class TechnitiumDnsProvider(DnsProvider):
                     redactions=redactions,
                 )
             except (ConnectionError, ValueError) as exc:
-                endpoint_errors[f"zone:{zname}"] = str(exc)[:180]
+                err = redact_secrets(str(exc), redactions)[:180]
+                endpoint_errors[f"zone:{zname}"] = err
+                zone_coverage[zname] = {"ok": False, "error": err}
                 continue
 
             if zcode in (401, 403):
-                return _fail_batch("auth_failed", f"Technitium rejected token for zone {zname} (HTTP {zcode})")
+                return _fail_batch(
+                    "auth_failed",
+                    f"Technitium rejected token for zone {zname} (HTTP {zcode})",
+                    extra_meta={"zoneCoverage": zone_coverage},
+                )
             if zcode == 429:
                 return _fail_batch(
                     "rate_limited",
                     f"Technitium rate limited on zone {zname} (HTTP 429)",
                     retry_after=parse_retry_after(zhdrs.get("retry-after")),
+                    extra_meta={"zoneCoverage": zone_coverage},
                 )
-            if zcode >= 400:
-                endpoint_errors[f"zone:{zname}"] = f"HTTP {zcode}"
+            if zcode != 200:
+                err = f"HTTP {zcode}"
+                endpoint_errors[f"zone:{zname}"] = err
+                zone_coverage[zname] = {"ok": False, "error": err}
                 continue
 
             z_env_kind, z_env_err = self._envelope_error(zpayload)
             if z_env_kind == "auth_failed":
-                return _fail_batch("auth_failed", z_env_err or "Technitium invalid token")
-            if z_env_kind is not None:
-                endpoint_errors[f"zone:{zname}"] = z_env_err or "zone error"
+                return _fail_batch(
+                    "auth_failed",
+                    z_env_err or "Technitium token rejected",
+                    extra_meta={"zoneCoverage": zone_coverage},
+                )
+            if z_env_kind is not None or not self._records_payload_valid(zpayload):
+                err = z_env_err or "invalid Technitium zone records response schema"
+                endpoint_errors[f"zone:{zname}"] = err
+                zone_coverage[zname] = {"ok": False, "error": err}
                 continue
 
             recs = parse_technitium_zone_records(
@@ -640,6 +736,7 @@ class TechnitiumDnsProvider(DnsProvider):
             )
             observations.extend(recs)
             dns_record_count += len(recs)
+            zone_coverage[zname] = {"ok": True, "recordCount": len(recs)}
 
         # 3. Fetch DHCP leases (empty list when DHCP unused is normal)
         try:
@@ -650,21 +747,32 @@ class TechnitiumDnsProvider(DnsProvider):
                 redactions=redactions,
             )
             if lcode in (401, 403):
-                return _fail_batch("auth_failed", f"Technitium rejected token on DHCP leases (HTTP {lcode})")
+                return _fail_batch(
+                    "auth_failed",
+                    f"Technitium rejected token on DHCP leases (HTTP {lcode})",
+                    extra_meta={"zoneCoverage": zone_coverage},
+                )
             if lcode == 429:
                 return _fail_batch(
                     "rate_limited",
                     "Technitium rate limited on DHCP leases (HTTP 429)",
                     retry_after=parse_retry_after(lhdrs.get("retry-after")),
+                    extra_meta={"zoneCoverage": zone_coverage},
                 )
-            if lcode >= 400:
+            if lcode != 200:
                 endpoint_errors["dhcp_leases"] = f"HTTP {lcode}"
             else:
                 l_env_kind, l_env_err = self._envelope_error(lpayload)
                 if l_env_kind == "auth_failed":
-                    return _fail_batch("auth_failed", l_env_err or "Technitium invalid token")
-                if l_env_kind is not None:
-                    endpoint_errors["dhcp_leases"] = l_env_err or "dhcp error"
+                    return _fail_batch(
+                        "auth_failed",
+                        l_env_err or "Technitium token rejected",
+                        extra_meta={"zoneCoverage": zone_coverage},
+                    )
+                if l_env_kind is not None or not self._leases_payload_valid(lpayload):
+                    endpoint_errors["dhcp_leases"] = (
+                        l_env_err or "invalid Technitium DHCP leases response schema"
+                    )
                 else:
                     leases, lease_recs = parse_technitium_dhcp_leases(
                         lpayload,
@@ -676,7 +784,7 @@ class TechnitiumDnsProvider(DnsProvider):
                     observations.extend(lease_recs)
                     dns_record_count += len(lease_recs)
         except (ConnectionError, ValueError) as exc:
-            endpoint_errors["dhcp_leases"] = str(exc)[:180]
+            endpoint_errors["dhcp_leases"] = redact_secrets(str(exc), redactions)[:180]
 
         finished = utc_now_iso()
         batch_status = "partial" if endpoint_errors else "ok"
@@ -695,8 +803,19 @@ class TechnitiumDnsProvider(DnsProvider):
         )
         observations.insert(0, resolver_obs)
 
+        failed_zones = sorted(z for z, cov in zone_coverage.items() if not cov.get("ok"))
+        failed_endpoints = sorted(
+            key
+            for key in endpoint_errors
+            if key == "dhcp_leases" or key.startswith("zone:")
+        )
+        failed_capabilities: list[str] = []
+        if failed_zones or "zone_records" in failed_endpoints:
+            failed_capabilities.append("zone_records")
+        if "dhcp_leases" in endpoint_errors:
+            failed_capabilities.append("dhcp_leases")
         error_summary = (
-            "; ".join(f"{k}: {v}" for k, v in sorted(endpoint_errors.items()))[:240]
+            redact_secrets("; ".join(f"{k}: {v}" for k, v in sorted(endpoint_errors.items())), redactions)[:240]
             if endpoint_errors
             else None
         )
@@ -712,8 +831,27 @@ class TechnitiumDnsProvider(DnsProvider):
             metadata={
                 "instanceId": self._instance_id,
                 "url": self._base_url,
-                "zones": [z["name"] for z in zones],
-                "warnings": warnings,
+                "zones": [redact_secrets(z["name"], redactions) for z in zones],
+                "warnings": list(self._warnings),
                 "endpointErrors": endpoint_errors,
+                "zoneCoverage": zone_coverage,
+                "tlsPinnedAt": self._tofu_pinned_at,
+                "capabilityCoverage": {
+                    "zones_list": {"ok": True, "error": None},
+                    "zone_records": {
+                        "ok": not failed_zones,
+                        "error": None if not failed_zones else f"failed zones: {', '.join(failed_zones)}",
+                    },
+                    "dhcp_leases": {
+                        "ok": "dhcp_leases" not in endpoint_errors,
+                        "error": endpoint_errors.get("dhcp_leases"),
+                    },
+                },
+                "dnsRecordCoverage": {
+                    "complete": not failed_zones and "dhcp_leases" not in endpoint_errors,
+                    "failedZones": failed_zones,
+                    "failedEndpoints": [k for k in failed_endpoints if k == "dhcp_leases"],
+                    "validated": True,
+                },
             },
         )

@@ -2,26 +2,27 @@
   "schemaVersion": 1,
   "id": "donnie.homelab-mesh",
   "name": "Lanarchy",
-  "version": "0.4.3",
+  "version": "1.0.0-alpha.1",
   "author": "Donnie Fiander",
   "license": "MIT",
-  "description": "Homelab status map and list in the Omarchy bar \u2014 machines, Caddy services, UniFi, and Find hosts.",
+  "description": "Living architectural LAN atlas, unified Hosts & DNS ledger, and read-only source health in the Omarchy bar.",
   "homepage": "https://github.com/DonnieFi/OmarPlugs",
   "repository": "https://github.com/DonnieFi/OmarPlugs",
   "kinds": [
     "bar-widget"
   ],
   "entryPoints": {
-    "barWidget": "Panel.qml"
+    "barWidget": "LanarchyWidget.qml"
   },
   "barWidget": {
     "displayName": "Lanarchy",
-    "description": "Letterbox topology map and machines / LAN / proxy health.",
+    "description": "Living LAN atlas, dual-resolver DNS comparison, and reverse-proxy path trace.",
     "category": "Network",
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "refreshIntervalSec": 15
+      "refreshIntervalSec": 15,
+      "barReadout": "hosts"
     },
     "schema": [
       {
@@ -32,6 +33,18 @@
         "max": 120,
         "step": 5,
         "defaultValue": 15
+      },
+      {
+        "key": "barReadout",
+        "type": "enum",
+        "label": "Bar readout",
+        "options": [
+          "hosts",
+          "attention",
+          "dns",
+          "minimal"
+        ],
+        "defaultValue": "hosts"
       }
     ]
   }

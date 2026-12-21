@@ -145,6 +145,9 @@ function buildPalette(paperValue, inkValue, accentValue, selectedFillValue) {
 
     const secondaryStart = compositeOver(withAlpha(ink, isLight ? 0.76 : 0.78), paper)
     const subtleStart = compositeOver(withAlpha(ink, isLight ? 0.62 : 0.64), paper)
+    // Structural hairlines stay quiet but never disappear on low-contrast
+    // light themes (White, Lupine, Rosé Pine, Catppuccin Latte).
+    const hairlineStart = compositeOver(withAlpha(ink, isLight ? 0.16 : 0.14), paper)
 
     const cautionBase = isLight ? "#9a6700" : "#d29922"
     const downBase = isLight ? "#c62828" : "#f05252"
@@ -152,6 +155,7 @@ function buildPalette(paperValue, inkValue, accentValue, selectedFillValue) {
     return {
         isLight: isLight,
         paperLuminance: relativeLuminance(paper),
+        hairline: ensureContrast(hairlineStart, paper, ink, 1.35),
         secondary: ensureContrast(secondaryStart, paper, ink, 4.5),
         secondaryOnSelected: ensureContrast(secondaryStart, selectedSurface, ink, 4.5),
         cautionOnSelected: ensureContrast(cautionBase, selectedSurface, ink, 4.5),

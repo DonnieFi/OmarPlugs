@@ -150,6 +150,66 @@ class TestCloudflareExternalProvider(unittest.TestCase):
             found = find_cf_binary(home_dir=home, which_fn=lambda _name: None)
             self.assertEqual(found, str(cf_bin))
 
+    def test_cf_natural_version_sort_table_empty_cells_and_route_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            for version in ("1.9.0", "1.10.0"):
+                cf_bin = home / f".local/share/mise/installs/npm-cf/{version}/node_modules/.bin/cf"
+                cf_bin.parent.mkdir(parents=True)
+                cf_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                cf_bin.chmod(0o755)
+            found = find_cf_binary(home_dir=home, which_fn=lambda _name: None)
+            self.assertEqual(
+                found,
+                str(home / ".local/share/mise/installs/npm-cf/1.10.0/node_modules/.bin/cf"),
+            )
+
+        box_table = (
+            "│ NAME │ ID │ UPDATED_ON │\n"
+            "│ wkr-box │ │ 2026-12-21T01:00:00Z │\n"
+        )
+        eps = parse_cf_workers_output(box_table)
+        self.assertEqual(len(eps), 1)
+        self.assertEqual(eps[0].endpoint_id, "cf:worker:wkr-box")
+        self.assertEqual(eps[0].observed_at, "2026-12-21T01:00:00Z")
+
+        route_eps = parse_cf_workers_output(
+            [{"id": "w-route", "name": "route-worker", "routes": ["https://gw.example.com/*"]}]
+        )
+        self.assertEqual(route_eps[0].url, "https://gw.example.com")
+        self.assertEqual(route_eps[0].hostname, "gw.example.com")
+
+    def test_cf_account_id_is_url_quoted(self) -> None:
+        old_tok = os.environ.pop("CLOUDFLARE_API_TOKEN", None)
+        old_acc = os.environ.pop("CLOUDFLARE_ACCOUNT_ID", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                sec = home / "cf-secrets.json"
+                sec.write_text('{"apiToken":"tok","accountId":"acc/123"}', encoding="utf-8")
+                sec.chmod(0o600)
+                seen: list[str] = []
+
+                def fake_api(url: str, _headers: dict[str, str], _timeout: float):
+                    seen.append(url)
+                    if url.endswith("/workers/subdomain"):
+                        return {"result": {"subdomain": "homelab"}}
+                    return {"result": []}
+
+                prov = CloudflareExternalProvider(
+                    secrets_path=sec,
+                    home_dir=home,
+                    which_fn=lambda _name: None,
+                    api_getter=fake_api,
+                )
+                self.assertEqual(prov.collect().status, "ok")
+                self.assertTrue(any("/accounts/acc%2F123/workers/scripts" in u for u in seen), seen)
+        finally:
+            if old_tok is not None:
+                os.environ["CLOUDFLARE_API_TOKEN"] = old_tok
+            if old_acc is not None:
+                os.environ["CLOUDFLARE_ACCOUNT_ID"] = old_acc
+
     def test_cf_cli_json_banner_table_and_retired_worker_auto_disappears(self) -> None:
         invocations: list[list[str]] = []
 
@@ -418,6 +478,25 @@ class TestModalExternalProvider(unittest.TestCase):
             self.assertEqual(b_ok.observations[0].endpoint_id, "modal:ap-12345")
             self.assertNotIn("SUPERSECRET", json.dumps(b_ok.to_dict()))
             self.assertNotIn("SUPERSECRET", json.dumps(dict(b_ok.metadata)))
+
+
+    def test_modal_toml_requires_0600_regular_owner_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            toml_file = home / ".modal.toml"
+            toml_file.write_text(
+                '[prod]\nactive = true\nenvironment = "main"\ntoken_secret = "SECRET"\n',
+                encoding="utf-8",
+            )
+            toml_file.chmod(0o644)
+            self.assertFalse(inspect_modal_toml_profile(toml_file)["present"])
+
+            toml_file.chmod(0o600)
+            self.assertTrue(inspect_modal_toml_profile(toml_file)["present"])
+
+            link = home / "link.toml"
+            link.symlink_to(toml_file)
+            self.assertFalse(inspect_modal_toml_profile(link)["present"])
 
 
 class TestTailscaleOverlayProvider(unittest.TestCase):

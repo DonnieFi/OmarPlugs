@@ -3,7 +3,7 @@
 Eliminates hardcoded cloud endpoint lists in ``inventory.json`` (so retired
 workers/apps disappear automatically) via a clean read-only ``ExternalProvider``
 contract and concrete adapters:
-  - ``ExternalEndpoint``: canonical frozen dataclass for cloud/edge endpoints.
+  - ``ExternalEndpointObservation``: canonical Phase 1 external endpoint contract.
   - ``ExternalProvider(BaseProvider)``: strictly read-only ABC (``provider_kind = 'external'``)
     so future providers (Fly.io, Cloudflare Tunnel, Tailscale Funnel, Railway,
     Vercel) slot in cleanly.
@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import urllib.error
 import urllib.request
@@ -48,7 +49,6 @@ from collectors.providers import (
     ExternalProvider,
     NetworkProvider,
     ObservationBatch,
-    ProxyUpstream,
     sanitize_provider_error,
     utc_now_iso,
 )
@@ -62,7 +62,6 @@ TAILSCALE_TIMEOUT_S = 4.0
 CF_API_BASE = "https://api.cloudflare.com/client/v4"
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_SECRET_FIELD_RE = re.compile(r"(token|secret|password|apikey|api_key|credential|auth)", re.I)
 _SECRET_KEY_NAMES: frozenset[str] = frozenset(
     {
         "token",
@@ -849,9 +848,7 @@ def _read_private_toml_text(path: Path, *, max_bytes: int = MAX_RESPONSE_BYTES) 
         return None
     try:
         st = os.fstat(fd)
-        import stat as _stat
-
-        if not _stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode):
             return None
         if st.st_uid != os.getuid():
             return None

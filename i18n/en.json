@@ -11,6 +11,10 @@
     "one": "%1 host observed",
     "other": "%1 hosts observed"
   },
+  "bar.tooltip.healthy": {
+    "one": "%1 healthy",
+    "other": "%1 healthy"
+  },
   "bar.tooltip.dnsRecords": {
     "one": "%1 local DNS record",
     "other": "%1 local DNS records"
@@ -169,6 +173,10 @@
   "action.clearFilter": "Clear filter",
   "help.title": "Keyboard shortcuts",
   "help.close": "Press Esc or ? to close",
+  "help.atlas": "Atlas",
+  "help.ledger": "Hosts & DNS",
+  "help.sources": "Sources",
+  "help.help": "Show this keymap",
   "help.views": "Atlas · Hosts & DNS · Sources",
   "help.move": "Move selection",
   "help.activate": "Inspect or toggle details",

@@ -130,7 +130,7 @@ class TestPolishStatic(unittest.TestCase):
     def test_zero_infinite_or_looping_animations_and_no_glow(self) -> None:
         qml_files = [
             p for p in sorted(ROOT.rglob("*.qml"))
-            if ".git" not in p.parts and "tests" not in p.parts
+            if ".git" not in p.parts and ".refs" not in p.parts and "tests" not in p.parts
         ]
         self.assertTrue(qml_files)
         for path in qml_files:

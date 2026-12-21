@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 from collectors.caddy import (
     DEFAULT_TIMEOUT_S,
     MAX_RESPONSE_BYTES,
+    build_no_redirect_opener,
     build_verified_opener,
     is_loopback_host,
     parse_upstream_dial,
@@ -456,7 +457,7 @@ class TraefikProxyProvider(ProxyProvider):
             with opener.open(req, timeout=self._timeout_s) as resp:
                 raw = read_limited_bytes(resp, max_bytes=MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
         else:
-            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+            with build_no_redirect_opener().open(req, timeout=self._timeout_s) as resp:
                 raw = read_limited_bytes(resp, max_bytes=MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
         return json.loads(raw) if raw else []
 

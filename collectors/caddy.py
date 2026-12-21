@@ -844,6 +844,23 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         return conn
 
 
+class RefuseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects for read-only credentialed API clients.
+
+    Returning ``None`` from ``redirect_request`` makes urllib raise the 3xx
+    ``HTTPError`` instead of following the redirect, so Authorization/Cookie/
+    X-API-KEY headers are never forwarded to another host or downgraded to HTTP.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def build_no_redirect_opener() -> urllib.request.OpenerDirector:
+    """Build an opener for plain HTTP clients that refuses every redirect."""
+    return urllib.request.build_opener(RefuseRedirectHandler())
+
+
 def build_verified_opener(
     url: str,
     *,
@@ -852,11 +869,11 @@ def build_verified_opener(
 ) -> urllib.request.OpenerDirector:
     """Build a strict TLS urllib opener (system CA, custom CA PEM, or leaf SHA-256 pin).
 
-    NEVER disables TLS verification.
+    NEVER disables TLS verification. Refuses all redirects to avoid credential leaks.
     """
     pin = _normalize_fingerprint(fingerprint)
     if pin:
-        return urllib.request.build_opener(_PinnedHTTPSHandler(pin))
+        return urllib.request.build_opener(_PinnedHTTPSHandler(pin), RefuseRedirectHandler())
     if ca_file:
         ctx = ssl.create_default_context(cafile=str(ca_file))
     else:
@@ -868,7 +885,7 @@ def build_verified_opener(
         ctx.check_hostname = False
     except ValueError:
         ctx.check_hostname = bool(host)
-    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), RefuseRedirectHandler())
 
 
 def read_limited_bytes(resp: Any, *, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
@@ -905,7 +922,7 @@ def _http_get_url(
         with opener.open(req, timeout=timeout) as resp:
             headers = {k.lower(): v for k, v in resp.headers.items()}
             return int(resp.status), headers, read_limited_bytes(resp)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with build_no_redirect_opener().open(req, timeout=timeout) as resp:
         headers = {k.lower(): v for k, v in resp.headers.items()}
         return int(resp.status), headers, read_limited_bytes(resp)
 

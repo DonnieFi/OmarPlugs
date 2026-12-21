@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode, urlparse
 
+from collectors.caddy import RefuseRedirectHandler
 from collectors.identity import (
     normalize_fqdn,
     normalize_ip,
@@ -314,8 +315,11 @@ def _opener_for_trust(trust: UniFiTlsTrust) -> urllib.request.OpenerDirector:
     if trust.mode == "pin":
         if not trust.fingerprint:
             raise RuntimeError("unifi TLS pin is empty")
-        return urllib.request.build_opener(_UniFiPinnedHTTPSHandler(trust.fingerprint))
-    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ssl_context_for(trust)))
+        return urllib.request.build_opener(_UniFiPinnedHTTPSHandler(trust.fingerprint), RefuseRedirectHandler())
+    return urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=_ssl_context_for(trust)),
+        RefuseRedirectHandler(),
+    )
 
 
 def _read_limited(resp: Any, *, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:

@@ -1,0 +1,148 @@
+{
+  "app.title": "LANARCHY",
+  "nav.atlas": "1 Atlas",
+  "nav.ledger": "2 Hosts & DNS",
+  "nav.sources": "3 Sources",
+  "nav.refresh": "Refresh",
+  "nav.refreshTooltip": "Refresh observations (r)",
+  "bar.tooltip.title": "Lanarchy",
+  "bar.tooltip.hosts": {
+    "one": "%1 host observed",
+    "other": "%1 hosts observed"
+  },
+  "bar.tooltip.dnsNames": {
+    "one": "%1 local DNS name",
+    "other": "%1 local DNS names"
+  },
+  "bar.tooltip.routes": {
+    "one": "%1 proxy route",
+    "other": "%1 proxy routes"
+  },
+  "bar.tooltip.differs": {
+    "one": "%1 DNS record differs",
+    "other": "%1 DNS records differ"
+  },
+  "bar.tooltip.incidents": {
+    "one": "%1 item needs attention",
+    "other": "%1 items need attention"
+  },
+  "bar.tooltip.updated": "Updated %1",
+  "bar.tooltip.stale": "Last observed %1 (stale)",
+  "bar.tooltip.waiting": "Observing local network…",
+  "bar.menu.atlas": "Atlas",
+  "bar.menu.ledger": "Hosts & DNS",
+  "bar.menu.sources": "Sources",
+  "bar.menu.readout": "READOUT",
+  "bar.menu.mode.hosts": "Hosts",
+  "bar.menu.mode.attention": "Attention",
+  "bar.menu.mode.dns": "DNS",
+  "bar.menu.mode.minimal": "Icon only",
+  "bar.menu.refresh": "Refresh",
+  "status.reachable": "Reachable",
+  "status.observed": "Observed",
+  "status.new": "New arrival",
+  "status.degraded": "Degraded",
+  "status.drift": "DNS drift",
+  "status.down": "Unreachable",
+  "status.muted": "Muted",
+  "status.unknown": "Unknown",
+  "summary.hosts": {
+    "one": "%1 host",
+    "other": "%1 hosts"
+  },
+  "summary.names": {
+    "one": "%1 name",
+    "other": "%1 names"
+  },
+  "summary.routes": {
+    "one": "%1 route",
+    "other": "%1 routes"
+  },
+  "summary.attention": {
+    "one": "%1 needs attention",
+    "other": "%1 need attention"
+  },
+  "summary.updated": "Updated %1",
+  "summary.stale": "Stale · %1",
+  "summary.waiting": "Waiting for collector…",
+  "resolver.heading": "DNS",
+  "resolver.agree": {
+    "one": "%1 name agrees",
+    "other": "%1 names agree"
+  },
+  "resolver.differs": {
+    "one": "%1 difference",
+    "other": "%1 differences"
+  },
+  "resolver.localNames": {
+    "one": "%1 local name",
+    "other": "%1 local names"
+  },
+  "resolver.noResponse": "No response",
+  "resolver.comparisonPaused": "Comparison paused",
+  "atlas.hostsHeading": "HOSTS",
+  "atlas.resolversHeading": "RESOLVERS",
+  "atlas.routesHeading": "PROXY ROUTES",
+  "atlas.inspectorHeading": "INSPECTOR",
+  "atlas.inspectorEmpty": "Select a host, resolver, or route to trace its relationships.",
+  "atlas.gatewayLabel": "Gateway",
+  "atlas.internetLabel": "Internet",
+  "atlas.otherDevices": {
+    "one": "%1 other observed device",
+    "other": "%1 other observed devices"
+  },
+  "atlas.emptyTitle": "Listening to your local network",
+  "atlas.emptyDetail": "Local interfaces, neighbours, and configured sources will appear here automatically once the collector completes its first pass.",
+  "ledger.filterPlaceholder": "Filter hosts, addresses, MACs, DNS names, or routes… (/)",
+  "ledger.filter.all": "All",
+  "ledger.filter.attention": "Attention",
+  "ledger.filter.hosts": "Hosts",
+  "ledger.filter.dns": "DNS",
+  "ledger.filter.routes": "Routes",
+  "ledger.filter.new": "New",
+  "ledger.col.host": "HOST",
+  "ledger.col.address": "ADDRESS",
+  "ledger.col.dns": "DNS",
+  "ledger.col.rtt": "RTT",
+  "ledger.col.rx": "RX",
+  "ledger.col.tx": "TX",
+  "ledger.col.status": "STATE",
+  "ledger.emptyTitle": "No hosts observed yet",
+  "ledger.emptyDetail": "Start or refresh the local collector to populate hosts, addresses, and local DNS records.",
+  "ledger.emptyFilterTitle": "No matching records",
+  "ledger.emptyFilterDetail": "Clear the filter or switch categories to see the rest of your network.",
+  "ledger.dnsCount": {
+    "one": "%1 name",
+    "other": "%1 names"
+  },
+  "ledger.dnsSection": "DNS RECORDS",
+  "ledger.routesSection": "REVERSE PROXY ROUTES",
+  "sources.heading": "OBSERVATION SOURCES",
+  "sources.resolversHeading": "DNS RESOLVERS",
+  "sources.emptyTitle": "No source coverage reported yet",
+  "sources.emptyDetail": "Lanarchy discovers local interfaces, default routes, and neighbours automatically without credentials.",
+  "sources.status.ok": "Connected",
+  "sources.status.partial": "Partial",
+  "sources.status.auth_failed": "Auth required",
+  "sources.status.unreachable": "Unreachable",
+  "sources.status.rate_limited": "Rate limited",
+  "sources.status.stale": "Stale",
+  "sources.status.unconfigured": "Available",
+  "chart.latencyTitle": "Latency · 24h",
+  "chart.rateTitle": "Receive rate · 24h",
+  "chart.min": "Min %1",
+  "chart.median": "Median %1",
+  "chart.peak": "Peak %1",
+  "chart.noSamples": "Waiting for history samples",
+  "chart.missingSample": "No sample",
+  "action.ssh": "SSH",
+  "action.copyIp": "Copy IP",
+  "action.copyDns": "Copy DNS",
+  "action.openHttps": "Open HTTPS",
+  "action.showInLedger": "Show in Hosts & DNS",
+  "action.showInAtlas": "Show in Atlas",
+  "action.refresh": "Refresh now",
+  "action.clearFilter": "Clear filter",
+  "help.title": "Keyboard shortcuts",
+  "help.close": "Press Esc or ? to close"
+}

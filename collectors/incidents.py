@@ -36,6 +36,12 @@ debounced state machine aligned with Snapshot v3:
   - Atomic state persistence at ``$XDG_STATE_HOME/lanarchy/incidents-v3.json``
     (refuses to write inside the plugin directory).
 
+Canonical engine kinds are lowercase: host_unreachable, source_degraded,
+resolver_unreachable, dns_effective_drift, dns_dangling_a, dns_dangling_cname,
+cname_conflict, proxy_route_failed, proxy_no_route, link_degraded and flapping.
+Snapshot-owned ip_conflict is merged by address. Use snapshot_incident_kind()
+at boundaries requiring the demo fixture's uppercase vocabulary.
+
 Pure Python 3 standard library only.
 """
 from __future__ import annotations
@@ -50,7 +56,7 @@ from typing import Any, Callable, Iterable
 
 import plugin_paths
 from collectors.history_v3 import checked_state_path
-from collectors.identity import normalize_fqdn, normalize_mac, sanitize_plain_text
+from collectors.identity import CAPABLE_NEGATIVE_SIGNALS, normalize_fqdn, normalize_ip, normalize_mac, sanitize_plain_text
 from collectors.providers import utc_now_iso
 
 INCIDENTS_SCHEMA_VERSION = 3
@@ -61,21 +67,6 @@ DEGRADED_SOURCE_STATUSES: frozenset[str] = frozenset(
 )
 
 SLEEPING_EXEMPT_ROLES: frozenset[str] = frozenset({"personal", "iot"})
-
-NON_DEFINITIVE_SIGNALS: frozenset[str] = frozenset(
-    {
-        "icmp_timeout",
-        "icmp_silence",
-        "icmp_no_reply",
-        "neighbor_stale",
-        "neighbor_delay",
-        "neighbor_probe",
-        "mdns_expired",
-        "dhcp_expired",
-        "tailscale_offline",
-        "wireguard_stale",
-    }
-)
 
 POSITIVE_PRESENCE_SIGNALS: frozenset[str] = frozenset(
     {
@@ -129,6 +120,13 @@ PROXY_ANOMALY_KINDS: frozenset[str] = frozenset(
         "proxy_no_route",
     }
 )
+
+
+def snapshot_incident_kind(kind: str) -> str:
+    """Translate canonical engine names to the legacy Snapshot v3 vocabulary."""
+    return {"dns_effective_drift": "SOURCE_DRIFT", "dns_dangling_a": "DNS_DANGLING_A_AAAA"}.get(
+        kind, kind.upper()
+    )
 
 
 @dataclass(frozen=True)
@@ -270,6 +268,8 @@ def empty_incidents_state() -> dict[str, Any]:
         "knownDnsRecords": {},
         "linkBaselines": {},
         "transitions": {},
+        "flapContext": {},
+        "coverageSources": [],
         "changes": [],
         "mutedSubjects": [],
         "lastNotifiedAt": {},
@@ -351,6 +351,11 @@ def _validate_loaded_state(raw: dict[str, Any]) -> dict[str, Any]:
                         and isinstance(c.get("id"), str) and _parse_ts(c.get("ts"))
                         and _parse_ts(c.get("expiresAt"))]
     state["mutedSubjects"] = [v for v in state["mutedSubjects"] if isinstance(v, str)]
+    state["coverageSources"] = [s for s in state["coverageSources"] if isinstance(s, str)]
+    state["flapContext"] = {
+        k: v for k, v in state["flapContext"].items() if isinstance(v, dict)
+        and _strings(v.get("subjects")) and _strings(v.get("dependencies"))
+    }
     state["transitions"] = {k: v for k, v in state["transitions"].items() if _strings(v)}
     return state
 
@@ -605,9 +610,10 @@ def _prune_transitions(state: dict[str, Any], now_dt: datetime, policy: Incident
             if (dt := _parse_ts(ts)) is not None and dt >= cutoff
         ]
         if kept:
-            trans_map[sid] = kept[-64:]
+            trans_map[sid] = kept
         else:
             del trans_map[sid]
+            state["flapContext"].pop(sid, None)
 
 
 def _record_transition(state: dict[str, Any], subject_id: str, now_iso: str) -> int:
@@ -643,7 +649,7 @@ def _prune_changes(state: dict[str, Any], now_dt: datetime, policy: IncidentPoli
         if exp is None:
             ts_dt = _parse_ts(chg.get("ts"))
             exp = (ts_dt + retention) if ts_dt is not None else None
-        if exp is not None and now_dt > exp:
+        if exp is not None and now_dt >= exp:
             continue
         kept.append(chg)
     state["changes"] = kept[-100:]
@@ -688,22 +694,47 @@ def _is_confirmed_host_failure(host: dict[str, Any]) -> bool:
     if presence != "offline":
         return False
     evidence = host.get("presenceEvidence")
-    if not isinstance(evidence, list) or not evidence:
-        # Minimal host payload with explicit presence="offline"
+    # Minimal payloads without evidence rely on the upstream offline verdict.
+    if evidence is None or evidence == []:
         return True
+    if not isinstance(evidence, list):
+        return False
     signals = {
         str(e.get("signal") or "").strip().lower()
         for e in evidence
         if isinstance(e, dict) and str(e.get("signal") or "").strip()
     }
-    if not signals:
-        return True
-    if signals & POSITIVE_PRESENCE_SIGNALS:
-        return False
-    if signals.issubset(NON_DEFINITIVE_SIGNALS):
-        # ICMP timeout / neighbor STALE / DHCP expiry alone NEVER opens host_unreachable.
-        return False
-    return True
+    return bool(signals & CAPABLE_NEGATIVE_SIGNALS) and not (signals & POSITIVE_PRESENCE_SIGNALS)
+
+
+def _host_sources(host: dict[str, Any]) -> set[str]:
+    signals = CAPABLE_NEGATIVE_SIGNALS if host.get("presence") == "offline" else POSITIVE_PRESENCE_SIGNALS
+    sources = {str(e["sourceId"]) for e in host.get("presenceEvidence") or ()
+               if isinstance(e, dict) and e.get("sourceId") and e.get("signal") in signals}
+    return sources or _sources(host)
+
+
+def _sources(item: dict[str, Any]) -> set[str]:
+    return {str(s) for s in [item.get("sourceId"), *(item.get("sourceIds") or ())] if s}
+
+
+def _resolver_sources(resolver: dict[str, Any], dns_sources: set[str]) -> set[str]:
+    sources = _sources(resolver)
+    if not sources or sources == {"local:dns"}:
+        name = str(resolver.get("name") or "").lower()
+        if name:
+            sources.update(s for s in dns_sources if s.lower().endswith(f":{name}"))
+    return sources
+
+
+def _unique(items: Iterable[dict[str, Any]], key: str = "id") -> list[dict[str, Any]]:
+    return list({str(item[key]): item for item in items if isinstance(item, dict) and item.get(key)}.values())
+
+
+def _route_subjects(subjects: list[str], *routes: dict[str, Any]) -> list[str]:
+    for route in routes:
+        subjects.extend([route.get("proxyHostId"), *(route.get("backendHostIds") or ())])
+    return list(dict.fromkeys(str(s) for s in subjects if s))
 
 
 def _host_stable_arrival_key(host: dict[str, Any]) -> str | None:
@@ -785,13 +816,20 @@ def _seed_baseline(
     fresh["lastPid"] = collector_pid
     fresh["lastBootId"] = boot_id
 
+    coverage = _unique(snapshot.get("coverage") or (), "sourceId")
+    fresh["coverageSources"] = [c["sourceId"] for c in coverage]
+    blocked = {c["sourceId"] for c in coverage if c.get("status") != "ok"}
     for host in snapshot.get("hosts") or ():
         if not isinstance(host, dict):
             continue
         hid = str(host.get("id") or "").strip()
         if not hid:
             continue
-        fresh["hostStates"][hid] = str(host.get("presence") or "unknown").lower()
+        presence = str(host.get("presence") or "unknown").lower()
+        if not _host_sources(host) & blocked and (
+            presence in ("online", "seen_recently") or _is_confirmed_host_failure(host)
+        ):
+            fresh["hostStates"][hid] = presence
         akey = _host_stable_arrival_key(host)
         if akey:
             fresh["knownHosts"][akey] = {
@@ -807,10 +845,9 @@ def _seed_baseline(
             }
 
     # Seed baseline DNS records from non-degraded, non-disabled sources
-    excluded_sources = _excluded_sources_for_records(snapshot.get("coverage") or ())
     rec_map = _extract_dns_record_map(
         snapshot.get("records") or (),
-        excluded_sources=excluded_sources,
+        excluded_sources=blocked,
     )
     for k, vals in rec_map.items():
         fresh["knownDnsRecords"][_record_key_to_str(k)] = vals
@@ -819,7 +856,7 @@ def _seed_baseline(
     for iface in snapshot.get("interfaces") or ():
         if not isinstance(iface, dict) or iface.get("isVirtual"):
             continue
-        if iface.get("isWireless") is True:
+        if iface.get("isWireless") is True or _sources(iface) & blocked:
             continue
         iid = str(iface.get("id") or "").strip()
         speed = _positive_float(iface.get("linkSpeedMbit"))
@@ -852,20 +889,6 @@ def _positive_float(raw: Any) -> float | None:
     if not math.isfinite(val) or val <= 0:
         return None
     return val
-
-
-def _excluded_sources_for_records(coverage: Iterable[dict[str, Any]]) -> set[str]:
-    out: set[str] = set()
-    for cov in coverage or ():
-        if not isinstance(cov, dict):
-            continue
-        sid = str(cov.get("sourceId") or "").strip()
-        if not sid:
-            continue
-        status = str(cov.get("status") or "").strip().lower()
-        if status == "disabled" or _is_source_degraded(cov):
-            out.add(sid)
-    return out
 
 
 def _is_source_degraded(cov: dict[str, Any]) -> bool:
@@ -1010,7 +1033,7 @@ def _advance_tracker_failure(
     if require_both_checks_and_time:
         should_open = hits >= fail_checks and elapsed >= fail_min_sec
     else:
-        should_open = hits >= fail_checks or (hits >= 2 and elapsed >= fail_min_sec)
+        should_open = hits >= fail_checks or (fail_min_sec > 0 and hits >= 2 and elapsed >= fail_min_sec)
 
     was_open = t.get("state") == "open"
     if not was_open and should_open:
@@ -1069,6 +1092,9 @@ def _advance_tracker_clean(
         fsub = t.get("flapSubject") or ((t.get("subjects") or [None])[0])
         if count_flap_on_resolve and fsub:
             _record_transition(state, str(fsub), now_iso)
+            state["flapContext"][str(fsub)] = {
+                "subjects": t["subjects"], "dependencies": t.get("dependencies", []),
+            }
         recovery = _build_recovery_change(t, now_dt=now_dt, now_iso=now_iso, policy=policy)
         _upsert_change(state, recovery)
         del state["trackers"][inc_id]
@@ -1111,6 +1137,73 @@ def _serialize_incident(
 # ---------------------------------------------------------------------------
 
 
+def _snapshot_conflicts(snapshot: dict[str, Any], muted: set[str]) -> list[dict[str, Any]]:
+    """Preserve Phase 1 IDs and union claimants of duplicate per-IP conflicts."""
+    rows = [i for i in snapshot.get("incidents") or ()
+            if isinstance(i, dict) and str(i.get("kind")).lower() == "ip_conflict"]
+    # Phase 1 already hashes the normalized IP into the ID. Older snapshots
+    # also carry ip: subjects, which let us merge supplied IDs for the same IP.
+    addresses = {}
+    for item in rows:
+        address = normalize_ip(item.get("ip") or next(
+            (s[3:] for s in item.get("subjects") or () if isinstance(s, str) and s.startswith("ip:")), None
+        ))
+        if address:
+            addresses[item["id"]] = address.ip
+
+    conflicts: dict[str, dict[str, Any]] = {}
+    for item in rows:
+        key = addresses.get(item["id"], item["id"])
+        conflict = conflicts.setdefault(key, dict(item, kind="IP_CONFLICT", subjects=[], macs=[]))
+        conflict["subjects"].extend(s for s in item.get("subjects") or () if s.startswith("host:"))
+        conflict["macs"].extend(item.get("macs") or ())
+
+    for key, conflict in conflicts.items():
+        subjects = conflict["subjects"]
+        macs = {mac for m in conflict["macs"] if (mac := normalize_mac(m))}
+        for host in snapshot.get("hosts") or ():
+            address = normalize_ip(host.get("primaryIp"))
+            mac = normalize_mac(host.get("primaryMac"))
+            if (address and address.ip == key) or host.get("id") in subjects or mac in macs:
+                if host.get("id"):
+                    subjects.append(host["id"])
+                if mac:
+                    macs.add(mac)
+        conflict["subjects"] = sorted(set(subjects))
+        conflict["macs"] = sorted(macs)
+        if key in addresses.values() and len(macs) > 1:
+            conflict["detail"] = f"Multiple MACs claim {key}: {', '.join(sorted(macs))}"
+        if muted.intersection(subjects):
+            conflict.update(state="muted", muted=True)
+    return list(conflicts.values())
+
+
+def _incident_summary(snapshot: dict[str, Any], incidents: list[dict[str, Any]], muted: set[str]) -> dict[str, Any]:
+    """Keep factual counts while deriving actionable health from unmuted subjects."""
+    from inspect import signature
+    from collectors.snapshot import compute_summary
+
+    hosts = snapshot.get("hosts") or []
+    resolvers = snapshot.get("resolvers") or []
+    diffs = snapshot.get("dnsDiffs") or []
+    common = dict(records=snapshot.get("records") or [], routes=snapshot.get("routes") or [], incidents=incidents)
+    # Phase 1 adds coverage and external endpoint counts to the same contract.
+    if "coverage" in signature(compute_summary).parameters:
+        common.update(coverage=snapshot.get("coverage"), external_endpoints=snapshot.get("externalEndpoints"))
+    summary = compute_summary(hosts=hosts, resolvers=resolvers, dns_diffs=diffs, **common)
+    if muted:
+        quiet = muted.union(*(i["subjects"] for i in incidents if i.get("state") == "muted"))
+        actionable = compute_summary(
+            hosts=[h for h in hosts if h.get("id") not in muted],
+            resolvers=[r for r in resolvers if r.get("id") not in quiet and r.get("hostId") not in muted],
+            dns_diffs=[d for d in diffs if d.get("id") not in quiet],
+            **common,
+        )
+        for key in ("hostsAttention", "overallStatus"):
+            summary[key] = actionable[key]
+    return summary
+
+
 def evaluate_incidents(
     state: dict[str, Any],
     snapshot: dict[str, Any],
@@ -1130,6 +1223,8 @@ def evaluate_incidents(
     Mutates ``state`` in place (caller persists via ``save_incidents_state``)
     and returns a structured dict containing:
       - ``incidents``: Snapshot-v3-compatible list of active open/muted incidents
+      - ``summary``: mute-aware replacement for the snapshot summary. Publish it
+        alongside ``incidents`` without modifying the input snapshot.
       - ``changes``: non-expired meaningful change memory entries (newest first)
       - ``notifications``: newly emitted desktop notification payloads (0 on
         baseline, 0 for muted hosts, 0 for flapping subjects)
@@ -1153,7 +1248,9 @@ def evaluate_incidents(
     for hid, pref in prefs.items():
         if isinstance(pref, dict) and pref.get("muted") is True:
             effective_muted.add(str(hid))
+    effective_muted.update(state["mutedSubjects"])
     muted_hosts = effective_muted
+    conflicts = _snapshot_conflicts(snapshot, effective_muted)
 
     # 1. Silent first-run baseline or new network/gateway scope
     if not state.get("baselinedAt") or _scope_changed(state.get("networkScope"), scope):
@@ -1167,7 +1264,8 @@ def evaluate_incidents(
             scope=scope,
         )
         return {
-            "incidents": [],
+            "incidents": conflicts,
+            "summary": _incident_summary(snapshot, conflicts, effective_muted),
             "changes": [],
             "notifications": [],
             "flappingSubjects": {},
@@ -1192,68 +1290,74 @@ def evaluate_incidents(
     if restart_marker is not None:
         state["restarts"].append(restart_marker)
         state["restarts"] = state["restarts"][-50:]
-        # Clear pending (unconfirmed) failure streaks so post-restart recovery
-        # never triggers false flap storms or premature failures.
-        for tid in [k for k, v in state["trackers"].items() if isinstance(v, dict) and v.get("state") == "pending"]:
-            del state["trackers"][tid]
+        state["hostStates"].clear()
+        for tid, tracker in list(state["trackers"].items()):
+            if tracker["state"] == "pending":
+                del state["trackers"][tid]
+            else:
+                tracker["cleanStreak"] = tracker["consecutiveFailures"] = 0
+        for baseline in state["linkBaselines"].values():
+            baseline["candidateStreak"] = baseline["upgradeStreak"] = 0
 
     # Prune rolling windows before evaluating new observations
     _prune_transitions(state, now_dt, policy)
     _prune_changes(state, now_dt, policy)
 
     notifications: list[dict[str, Any]] = []
-    coverage = [c for c in (snapshot.get("coverage") or ()) if isinstance(c, dict)]
-    hosts = [h for h in (snapshot.get("hosts") or ()) if isinstance(h, dict)]
-    interfaces = [i for i in (snapshot.get("interfaces") or ()) if isinstance(i, dict)]
-    resolvers = [r for r in (snapshot.get("resolvers") or ()) if isinstance(r, dict)]
+    coverage = _unique(snapshot.get("coverage") or (), "sourceId")
+    hosts = _unique(snapshot.get("hosts") or ())
+    interfaces = _unique(snapshot.get("interfaces") or ())
+    resolvers = _unique(snapshot.get("resolvers") or ())
     records = [r for r in (snapshot.get("records") or ()) if isinstance(r, dict)]
     dns_diffs = [d for d in (snapshot.get("dnsDiffs") or ()) if isinstance(d, dict)]
-    routes = [r for r in (snapshot.get("routes") or ()) if isinstance(r, dict)]
+    routes = _unique(snapshot.get("routes") or ())
+    hosts_by_id = {h["id"]: h for h in hosts}
+    resolvers_by_id = {r["id"]: r for r in resolvers}
+    routes_by_id = {r["id"]: r for r in routes}
 
-    hosts_by_id = {str(h.get("id") or ""): h for h in hosts if h.get("id")}
-    resolvers_by_id = {str(r.get("id") or ""): r for r in resolvers if r.get("id")}
+    # Only providers that have advertised coverage are expected to report every
+    # pass. Derived sources (e.g. dns:diff) need not own a coverage entry.
+    degraded_sources = {c["sourceId"] for c in coverage if _is_source_degraded(c)}
+    healthy = {c["sourceId"] for c in coverage if c.get("status") == "ok"}
+    known = set(state["coverageSources"]) | {c["sourceId"] for c in coverage}
+    state["coverageSources"] = sorted(known)
+    blocked = known - healthy
+    dns_sources = {c["sourceId"] for c in coverage if c.get("providerKind") == "dns"}
+    proxy_sources = {c["sourceId"] for c in coverage if c.get("providerKind") == "proxy"}
+    failed_ids: set[str] = set()
+    clean_checks: dict[str, int] = {}
 
-    # 3. Correlated Source-Outage Grouping
-    degraded_sources: dict[str, dict[str, Any]] = {}
-    degraded_dns_sources: set[str] = set()
-    degraded_network_sources: set[str] = set()
-    degraded_proxy_sources: set[str] = set()
-    healthy_sources: set[str] = set()
-    seen_source_ids: set[str] = set()
+    def fail(dependencies: set[str], *, inc_id: str, resolver_ids: Iterable[str] = (), **kwargs: Any) -> None:
+        previous = state["trackers"].get(inc_id, {})
+        if not dependencies:
+            dependencies = set(previous.get("dependencies", ()))
+        if inc_id in failed_ids or dependencies & blocked:
+            return
+        failed_ids.add(inc_id)
+        tracker = _advance_tracker_failure(
+            state, inc_id=inc_id, now_dt=now_dt, now_iso=now_iso, policy=policy,
+            count_flap_on_open=not restart_detected and kwargs["kind"] != "host_unreachable",
+            notifications_out=notifications, **kwargs,
+        )
+        tracker["dependencies"] = sorted(dependencies)
+        tracker["resolverIds"] = sorted(resolver_ids)
+        if tracker["state"] == "open" and tracker["flapSubject"] in state["transitions"]:
+            state["flapContext"][tracker["flapSubject"]] = {
+                "subjects": tracker["subjects"], "dependencies": tracker["dependencies"],
+            }
 
+    # 3. Source health. Disabled, partial and missing coverage are indeterminate.
     for cov in coverage:
-        sid = str(cov.get("sourceId") or "").strip()
-        if not sid:
-            continue
-        seen_source_ids.add(sid)
-        pkind = str(cov.get("providerKind") or "").strip().lower()
+        sid = cov["sourceId"]
         status = str(cov.get("status") or "").strip().lower()
-        if status == "disabled":
-            _advance_tracker_clean(
-                state,
-                f"inc:source_degraded:{sid}",
-                resolve_checks=1,
-                now_dt=now_dt,
-                now_iso=now_iso,
-                policy=policy,
-                count_flap_on_resolve=False,
-            )
-            continue
-        if _is_source_degraded(cov):
-            degraded_sources[sid] = cov
-            if pkind == "dns":
-                degraded_dns_sources.add(sid)
-            elif pkind == "network":
-                degraded_network_sources.add(sid)
-            elif pkind == "proxy":
-                degraded_proxy_sources.add(sid)
+        if sid in degraded_sources:
             sev = "error" if status in ("unreachable", "auth_failed") else "warn"
             err_text = sanitize_plain_text(cov.get("error"))
             detail = f"{sid} is {status}" + (f" ({err_text})" if err_text else "")
             subjects = [sid]
             muted = is_subject_muted(state, subjects, muted_hosts=muted_hosts)
-            _advance_tracker_failure(
-                state,
+            fail(
+                set(),
                 inc_id=f"inc:source_degraded:{sid}",
                 kind="source_degraded",
                 severity=sev,
@@ -1274,24 +1378,10 @@ def evaluate_incidents(
                 fail_checks=policy.source_fail_checks,
                 fail_min_sec=0.0,
                 require_both_checks_and_time=False,
-                now_dt=now_dt,
-                now_iso=now_iso,
                 muted=muted,
-                policy=policy,
-                notifications_out=notifications,
-                count_flap_on_open=not restart_detected,
             )
-        else:
-            healthy_sources.add(sid)
-            _advance_tracker_clean(
-                state,
-                f"inc:source_degraded:{sid}",
-                resolve_checks=policy.source_resolve_checks,
-                now_dt=now_dt,
-                now_iso=now_iso,
-                policy=policy,
-                count_flap_on_resolve=not restart_detected,
-            )
+        elif sid in healthy:
+            clean_checks[f"inc:source_degraded:{sid}"] = policy.source_resolve_checks
 
     # 4. Host reachability hysteresis + substantive transition / flap tracking + new arrivals
     for host in hosts:
@@ -1300,45 +1390,30 @@ def evaluate_incidents(
             continue
         dname = sanitize_plain_text(host.get("displayName")) or hid
         presence = str(host.get("presence") or "unknown").strip().lower()
-        host_sources = [str(s) for s in (host.get("sourceIds") or ()) if s]
         inc_id = f"inc:host_unreachable:{hid}"
         muted = is_subject_muted(state, [hid], muted_hosts=muted_hosts)
         sleeping_exempt = _host_is_sleeping_exempt(host, prefs)
 
-        # Suppress cascading host alarms if host's network observation source is degraded
-        evidence_list = [e for e in (host.get("presenceEvidence") or ()) if isinstance(e, dict)]
-        negative_sources = {
-            str(e.get("sourceId") or "")
-            for e in evidence_list
-            if str(e.get("signal") or "").lower() not in POSITIVE_PRESENCE_SIGNALS
-            and str(e.get("sourceId") or "")
-        }
-        host_source_degraded = bool(degraded_network_sources) and (
-            ("local:network" in degraded_network_sources)
-            or (bool(host_sources) and all(s in degraded_sources for s in host_sources))
-            or (bool(negative_sources) and negative_sources.issubset(degraded_sources))
-            or (not evidence_list and any(s in degraded_network_sources for s in host_sources))
-        )
+        dependencies = _host_sources(host)
+        if dependencies & blocked:
+            continue
 
         # Track substantive healthy <-> offline transitions (NEVER unknown -> up, NEVER on restart,
         # NEVER for sleeping personal/IoT devices, NEVER while source is degraded)
         prev_pres = state["hostStates"].get(hid)
         confirmed_fail = _is_confirmed_host_failure(host)
-        if not restart_detected and not host_source_degraded and not sleeping_exempt:
+        if not restart_detected and not sleeping_exempt:
             was_healthy = prev_pres in ("online", "seen_recently")
             was_offline = prev_pres == "offline"
-            if was_healthy and confirmed_fail:
+            if (was_healthy and confirmed_fail) or (was_offline and presence in ("online", "seen_recently")):
                 _record_transition(state, hid, now_iso)
-            elif was_offline and presence in ("online", "seen_recently"):
-                _record_transition(state, hid, now_iso)
+                state["flapContext"][hid] = {"subjects": [hid], "dependencies": sorted(dependencies)}
 
-        # Only update stored substantive state when not unknown (or first record)
+        # Only store confirmed presence.
         if presence in ("online", "seen_recently"):
             state["hostStates"][hid] = presence
-        elif confirmed_fail and not host_source_degraded:
+        elif confirmed_fail:
             state["hostStates"][hid] = "offline"
-        elif hid not in state["hostStates"]:
-            state["hostStates"][hid] = presence
 
         # New arrival tracking (after baseline)
         akey = _host_stable_arrival_key(host)
@@ -1368,7 +1443,8 @@ def evaluate_incidents(
             ):
                 first_dt = _parse_ts(kentry.get("firstSeen")) or now_dt
                 expires_dt = first_dt + timedelta(hours=policy.change_retention_hours)
-                if now_dt <= expires_dt:
+                if now_dt < expires_dt:
+                    kentry.setdefault("confirmedAt", now_iso)
                     change = {
                         "id": f"chg:new_arrival:{hid}",
                         "kind": "new_arrival",
@@ -1380,7 +1456,7 @@ def evaluate_incidents(
                         "mac": kentry.get("mac"),
                         "randomizedMac": bool(host.get("randomizedMac")),
                         "firstSeen": str(kentry.get("firstSeen") or now_iso),
-                        "ts": now_iso,
+                        "ts": kentry["confirmedAt"],
                         "expiresAt": _format_ts(expires_dt),
                         "acknowledged": False,
                         "provenance": "derived",
@@ -1407,31 +1483,18 @@ def evaluate_incidents(
                         kentry["notified"] = True
 
         # Host failure hysteresis
-        if host_source_degraded or sleeping_exempt:
-            # Pause/suppress pending failure streaks on degraded source or exempt device
-            existing_t = state["trackers"].get(inc_id)
-            if sleeping_exempt and existing_t is not None:
-                del state["trackers"][inc_id]
+        if sleeping_exempt:
+            state["trackers"].pop(inc_id, None)
             continue
 
         if presence in ("online", "seen_recently"):
-            _advance_tracker_clean(
-                state,
-                inc_id,
-                resolve_checks=policy.host_resolve_checks,
-                now_dt=now_dt,
-                now_iso=now_iso,
-                policy=policy,
-                count_flap_on_resolve=False,  # host transition already recorded above
-            )
+            clean_checks[inc_id] = policy.host_resolve_checks
         elif confirmed_fail:
-            # On the very first pass after a collector restart, do not instantly fail
-            # based on pre-restart streak (pending was cleared above; this is check 1).
             checks_label = f"{policy.host_fail_checks} checks"
             ip_str = sanitize_plain_text(host.get("primaryIp"))
             detail = f"Unreachable · {checks_label}" + (f" · {ip_str}" if ip_str else "")
-            _advance_tracker_failure(
-                state,
+            fail(
+                dependencies,
                 inc_id=inc_id,
                 kind="host_unreachable",
                 severity="error",
@@ -1445,22 +1508,11 @@ def evaluate_incidents(
                 fail_checks=policy.host_fail_checks,
                 fail_min_sec=policy.host_fail_min_sec,
                 require_both_checks_and_time=True,
-                now_dt=now_dt,
-                now_iso=now_iso,
                 muted=muted,
-                policy=policy,
-                notifications_out=notifications,
-                count_flap_on_open=False,  # host transition already recorded above
             )
-        else:
-            # presence == "unknown" or ICMP-timeout-only: NEVER open, clear pending streak.
-            existing_t = state["trackers"].get(inc_id)
-            if isinstance(existing_t, dict) and existing_t.get("state") == "pending":
-                del state["trackers"][inc_id]
 
-    # 5. Direct Resolver Health (resolver_unreachable)
+    # 5. Direct resolver health
     unhealthy_resolver_ids: set[str] = set()
-    active_resolver_inc_ids: set[str] = set()
     for res in resolvers:
         rid = str(res.get("id") or "").strip()
         if not rid:
@@ -1468,24 +1520,24 @@ def evaluate_incidents(
         rname = sanitize_plain_text(res.get("name")) or str(res.get("address") or rid)
         rsrc = str(res.get("sourceId") or "").strip()
         rhost = str(res.get("hostId") or "").strip()
-        rstatus = str(res.get("status") or "ok").strip().lower()
+        rstatus = str(res.get("status") or "").strip().lower()
         accessible = res.get("accessible")
         is_unhealthy = (rstatus != "ok") or (accessible is False)
         inc_id = f"inc:resolver_unreachable:{rid}"
 
-        if is_unhealthy:
+        dependencies = _resolver_sources(res, dns_sources)
+        if is_unhealthy or dependencies & blocked:
             unhealthy_resolver_ids.add(rid)
-            # If the backing DNS source already emitted source_degraded, do not double-alert!
-            backed_by_degraded_source = (rsrc and rsrc in degraded_sources) or any(
-                dsid.lower().endswith(f":{rname.lower()}") for dsid in degraded_dns_sources
-            )
-            if backed_by_degraded_source:
-                continue
-            active_resolver_inc_ids.add(inc_id)
+        if res.get("fresh") is False:
+            unhealthy_resolver_ids.add(rid)
+            continue
+        if dependencies & blocked or (rstatus in ("", "unknown", "disabled") and accessible is not False):
+            continue
+        if is_unhealthy:
             subjects = [s for s in (rhost, rid) if s]
             muted = is_subject_muted(state, subjects, muted_hosts=muted_hosts)
-            _advance_tracker_failure(
-                state,
+            fail(
+                dependencies,
                 inc_id=inc_id,
                 kind="resolver_unreachable",
                 severity="error",
@@ -1506,47 +1558,56 @@ def evaluate_incidents(
                 fail_checks=policy.dns_fail_checks,
                 fail_min_sec=policy.dns_fail_min_sec,
                 require_both_checks_and_time=False,
-                now_dt=now_dt,
-                now_iso=now_iso,
                 muted=muted,
-                policy=policy,
-                notifications_out=notifications,
                 flap_subject=rid,
             )
         else:
-            if not (rsrc and rsrc in degraded_sources):
-                _advance_tracker_clean(
-                    state,
-                    inc_id,
-                    resolve_checks=policy.dns_resolve_checks,
-                    now_dt=now_dt,
-                    now_iso=now_iso,
-                    policy=policy,
-                )
+            clean_checks[inc_id] = policy.dns_resolve_checks
 
-    # 6. DNS Anomalies (dns_effective_drift, dns_dangling_a, dns_dangling_cname, cname_conflict)
-    #    Suppressed whenever a DNS source is degraded or compared resolvers are not healthy.
-    dns_comparison_healthy = (not degraded_dns_sources) and (not unhealthy_resolver_ids)
-    active_dns_inc_ids: set[str] = set()
-    active_proxy_inc_ids: set[str] = set()
-
+    # 6. Require a matching, complete comparison to confirm DNS recovery.
     for diff in dns_diffs:
         kind = _canonical_dns_diff_kind(diff.get("kind"))
-        if kind is None:
-            continue
         owner = normalize_fqdn(diff.get("owner")) or sanitize_plain_text(diff.get("owner"))
         diff_id = str(diff.get("id") or f"diff:{owner or kind}")
         diff_src = str(diff.get("sourceId") or "").strip()
-
+        diff_resolvers = diff.get("resolvers") or {}
+        if not isinstance(diff_resolvers, dict):
+            continue
+        dependencies = _sources(diff) - {"dns:diff"}
+        for rid, answer in diff_resolvers.items():
+            if isinstance(answer, dict):
+                resolver = {**resolvers_by_id.get(rid, {}), **answer}
+                dependencies.update(_resolver_sources(resolver, dns_sources))
+        if kind == "proxy_no_route" and not dependencies.intersection(proxy_sources):
+            dependencies.update(proxy_sources)
+        elif not dependencies or dependencies == {"local:dns"}:
+            dependencies.update(dns_sources)
+        if diff_src:
+            dependencies.add(diff_src)
+        if (dependencies & blocked or unhealthy_resolver_ids.intersection(diff_resolvers)
+                or diff.get("status", "ok") != "ok" or diff.get("complete") is False or diff.get("error")
+                or any(not isinstance(rv, dict) or rv.get("status") != "ok" or rv.get("accessible") is False
+                       or rv.get("fresh") is False or rv.get("error") for rv in diff_resolvers.values())):
+            continue
+        if kind is None:
+            if str(diff.get("kind")).lower() == "agree":
+                if not diff_resolvers and unhealthy_resolver_ids:
+                    continue
+                for anomaly in DNS_ANOMALY_KINDS - {"resolver_unreachable"}:
+                    tid = f"inc:{anomaly}:{owner or diff_id}"
+                    tracker = state["trackers"].get(tid)
+                    if not tracker or not set(tracker.get("resolverIds", ())).issubset(diff_resolvers):
+                        continue
+                    if anomaly == "dns_effective_drift" and len(diff_resolvers) < 2:
+                        continue
+                    clean_checks[tid] = policy.dns_resolve_checks
+            continue
+        inc_id = f"inc:{kind}:{owner or diff_id}"
         if kind == "proxy_no_route":
-            if degraded_proxy_sources or (diff_src and diff_src in degraded_sources):
-                continue
-            inc_id = f"inc:proxy_no_route:{owner or diff_id}"
-            active_proxy_inc_ids.add(inc_id)
-            subjects = [diff_id]
+            subjects = _route_subjects([diff_id], diff)
             muted = is_subject_muted(state, subjects, muted_hosts=muted_hosts)
-            _advance_tracker_failure(
-                state,
+            fail(
+                dependencies,
                 inc_id=inc_id,
                 kind="proxy_no_route",
                 severity="warn",
@@ -1560,31 +1621,15 @@ def evaluate_incidents(
                 fail_checks=policy.proxy_fail_checks,
                 fail_min_sec=policy.proxy_fail_min_sec,
                 require_both_checks_and_time=False,
-                now_dt=now_dt,
-                now_iso=now_iso,
                 muted=muted,
-                policy=policy,
-                notifications_out=notifications,
                 flap_subject=diff_id,
             )
             continue
 
-        # Gate DNS anomalies on healthy sources & compared resolvers
-        if degraded_dns_sources:
+        if kind == "dns_effective_drift" and (
+            (not diff_resolvers and unhealthy_resolver_ids) or len(diff_resolvers) == 1
+        ):
             continue
-        diff_resolvers = diff.get("resolvers") if isinstance(diff.get("resolvers"), dict) else {}
-        if kind == "dns_effective_drift":
-            if not dns_comparison_healthy:
-                continue
-            # Also verify every resolver explicitly attached to the diff reports ok
-            if any(
-                isinstance(rv, dict) and str(rv.get("status") or "ok").lower() != "ok"
-                for rv in diff_resolvers.values()
-            ):
-                continue
-
-        inc_id = f"inc:{kind}:{owner or diff_id}"
-        active_dns_inc_ids.add(inc_id)
 
         # Build deterministic signature from normalized resolver answers / summary
         sig_parts: list[str] = [kind, owner]
@@ -1600,8 +1645,8 @@ def evaluate_incidents(
 
         subjects: list[str] = []
         for rkey in sorted(diff_resolvers.keys()):
-            rinfo = resolvers_by_id.get(rkey)
-            if rinfo and rinfo.get("hostId") and rinfo["hostId"] not in subjects:
+            rinfo = resolvers_by_id.get(rkey) or diff_resolvers[rkey]
+            if rinfo.get("hostId") and rinfo["hostId"] not in subjects:
                 subjects.append(str(rinfo["hostId"]))
         if diff_id not in subjects:
             subjects.append(diff_id)
@@ -1624,10 +1669,11 @@ def evaluate_incidents(
         detail = sanitize_plain_text(diff.get("summary")) or title
         muted = is_subject_muted(state, subjects, muted_hosts=muted_hosts)
 
-        _advance_tracker_failure(
-            state,
+        fail(
+            dependencies,
             inc_id=inc_id,
             kind=kind,
+            resolver_ids=diff_resolvers,
             severity=sev,
             confidence=0.92,
             title=title,
@@ -1646,171 +1692,135 @@ def evaluate_incidents(
             fail_checks=policy.dns_fail_checks,
             fail_min_sec=policy.dns_fail_min_sec,
             require_both_checks_and_time=False,
-            now_dt=now_dt,
-            now_iso=now_iso,
             muted=muted,
-            policy=policy,
-            notifications_out=notifications,
             flap_subject=diff_id,
         )
 
-    # Auto-resolve previously tracked DNS anomalies ONLY when DNS sources/comparison are healthy
-    if not degraded_dns_sources:
-        for tid in list(state["trackers"].keys()):
-            t = state["trackers"].get(tid)
-            if not isinstance(t, dict):
-                continue
-            tkind = str(t.get("kind") or "")
-            if tkind not in DNS_ANOMALY_KINDS or tkind == "resolver_unreachable":
-                continue
-            if tkind == "dns_effective_drift" and not dns_comparison_healthy:
-                continue
-            if tid not in active_dns_inc_ids:
-                _advance_tracker_clean(
-                    state,
-                    tid,
-                    resolve_checks=policy.dns_resolve_checks,
-                    now_dt=now_dt,
-                    now_iso=now_iso,
-                    policy=policy,
-                )
-
-    # 7. Proxy anomalies (proxy_route_failed, proxy_no_route)
-    proxy_sources_healthy = not degraded_proxy_sources
-    if proxy_sources_healthy:
-        # 7a. Inspect route probe failures from snapshot routes or explicit proxy_probes
-        probes_map = proxy_probes or {}
-        for route in routes:
-            rt_id = str(route.get("id") or "").strip()
-            rsrc = str(route.get("sourceId") or "").strip()
-            if not rt_id or (rsrc and rsrc in degraded_sources):
-                continue
-            patterns = [str(p) for p in (route.get("hostPatterns") or ()) if p]
-            rname = patterns[0] if patterns else rt_id
-            probe = probes_map.get(rt_id) or (probes_map.get(rname) if rname else None)
-            route_status = str(route.get("probeStatus") or route.get("status") or "").strip().lower()
+    # 7. Proxy anomalies
+    probes_map = proxy_probes or {}
+    for route in routes:
+        rt_id = str(route.get("id") or "").strip()
+        rsrc = str(route.get("sourceId") or "").strip()
+        patterns = [str(p) for p in (route.get("hostPatterns") or ()) if p]
+        rname = patterns[0] if patterns else rt_id
+        probe = probes_map.get(rt_id, probes_map.get(rname))
+        dependencies = _sources(route)
+        if dependencies & blocked:
+            continue
+        for pattern in patterns:
+            tid = f"inc:proxy_no_route:{normalize_fqdn(pattern)}"
+            missing = state["trackers"].get(tid)
+            if missing and (not missing.get("dependencies") or dependencies.intersection(missing["dependencies"])):
+                clean_checks[tid] = policy.proxy_resolve_checks
+        if isinstance(probe, dict):
+            dependencies.update(_sources(probe))
+            code = probe.get("code", probe.get("httpCode"))
+            status = probe.get("status")
+            ok = probe.get("ok")
+        else:
+            code = route.get("httpCode")
+            status = route.get("probeStatus")
+            if not status and route.get("status") in ("failed", "error", "unreachable", "timeout"):
+                status = route["status"]
+            ok = None
+        if dependencies & blocked:
+            continue
+        status = str(status or "").lower()
+        try:
+            code = int(code) if code is not None and not isinstance(code, bool) else None
+        except (TypeError, ValueError, OverflowError):
             code = None
-            failed = False
-            if isinstance(probe, dict):
-                code = probe.get("code") if "code" in probe else probe.get("httpCode")
-                if probe.get("ok") is False or (code is not None and (int(code) == 0 or int(code) >= 500)):
-                    failed = True
-            elif route_status in ("failed", "error", "unreachable"):
-                failed = True
-                code = route.get("httpCode")
-            elif route.get("httpCode") is not None and (int(route["httpCode"]) == 0 or int(route["httpCode"]) >= 500):
-                failed = True
-                code = route.get("httpCode")
-
-            inc_id = f"inc:proxy_route_failed:{rt_id}"
-            if failed:
-                active_proxy_inc_ids.add(inc_id)
-                subjects = [rt_id]
-                for bid in route.get("backendHostIds") or ():
-                    if bid and str(bid) not in subjects:
-                        subjects.append(str(bid))
-                code_label = f"HTTPS {code}" if code and int(code) > 0 else "Connection failed"
-                muted = is_subject_muted(state, subjects, muted_hosts=muted_hosts)
-                _advance_tracker_failure(
-                    state,
-                    inc_id=inc_id,
-                    kind="proxy_route_failed",
-                    severity="error",
-                    confidence=0.92,
-                    title=f"{rname} · {code_label}",
-                    detail=f"Proxy route {rname} failed health check ({code_label})",
-                    subjects=subjects,
-                    subject_name=rname,
-                    evidence=[
-                        {
-                            "signal": "proxy_route_failed",
-                            "sourceId": rsrc or SOURCE_ID_ENGINE,
-                            "observedAt": now_iso,
-                            "detail": code_label,
-                        }
-                    ],
-                    signature=f"{rt_id}:{code_label}",
-                    fail_checks=policy.proxy_fail_checks,
-                    fail_min_sec=policy.proxy_fail_min_sec,
-                    require_both_checks_and_time=False,
-                    now_dt=now_dt,
-                    now_iso=now_iso,
-                    muted=muted,
-                    policy=policy,
-                    notifications_out=notifications,
-                    flap_subject=rt_id,
-                )
-
-        # 7b. Explicit proxy_anomalies (e.g. proxy_no_route / proxy_route_failed passed in)
-        for anom in proxy_anomalies or ():
-            if not isinstance(anom, dict):
-                continue
-            akind = sanitize_plain_text(anom.get("kind")).lower()
-            if akind not in PROXY_ANOMALY_KINDS:
-                continue
-            asrc = str(anom.get("sourceId") or "").strip()
-            if asrc and asrc in degraded_sources:
-                continue
-            target = normalize_fqdn(anom.get("owner") or anom.get("routeId") or anom.get("host")) or sanitize_plain_text(
-                anom.get("id")
-            )
-            if not target:
-                continue
-            inc_id = f"inc:{akind}:{target}"
-            active_proxy_inc_ids.add(inc_id)
-            subjects = [str(s) for s in (anom.get("subjects") or (target,)) if s]
-            code = anom.get("code") or anom.get("httpCode")
-            if akind == "proxy_route_failed":
-                code_label = f"HTTPS {code}" if code and int(code) > 0 else "Route failed"
-                title = sanitize_plain_text(anom.get("title")) or f"{target} · {code_label}"
-                sev = "error"
-            else:
-                title = sanitize_plain_text(anom.get("title")) or f"No proxy route for {target}"
-                sev = "warn"
-            detail = sanitize_plain_text(anom.get("detail") or anom.get("summary")) or title
+        inc_id = f"inc:proxy_route_failed:{rt_id}"
+        failed = ok is False or status in ("failed", "error", "unreachable", "timeout")
+        if failed or code == 0 or (code is not None and 500 <= code <= 599):
+            subjects = _route_subjects([rt_id], route)
+            code_label = f"HTTPS {code}" if code and int(code) > 0 else "Connection failed"
             muted = is_subject_muted(state, subjects, muted_hosts=muted_hosts)
-            _advance_tracker_failure(
-                state,
+            fail(
+                dependencies,
                 inc_id=inc_id,
-                kind=akind,
-                severity=sev,
-                confidence=0.9,
-                title=title,
-                detail=detail,
+                kind="proxy_route_failed",
+                severity="error",
+                confidence=0.92,
+                title=f"{rname} · {code_label}",
+                detail=f"Proxy route {rname} failed health check ({code_label})",
                 subjects=subjects,
-                subject_name=target,
-                evidence=[{"signal": akind, "sourceId": asrc or SOURCE_ID_ENGINE, "observedAt": now_iso, "detail": detail}],
-                signature=f"{akind}:{target}:{detail}",
+                subject_name=rname,
+                evidence=[
+                    {
+                        "signal": "proxy_route_failed",
+                        "sourceId": rsrc or SOURCE_ID_ENGINE,
+                        "observedAt": now_iso,
+                        "detail": code_label,
+                    }
+                ],
+                signature=f"{rt_id}:{code_label}",
                 fail_checks=policy.proxy_fail_checks,
                 fail_min_sec=policy.proxy_fail_min_sec,
                 require_both_checks_and_time=False,
-                now_dt=now_dt,
-                now_iso=now_iso,
                 muted=muted,
-                policy=policy,
-                notifications_out=notifications,
-                flap_subject=target,
+                flap_subject=rt_id,
             )
 
-        # Auto-resolve proxy incidents that are now clean
-        for tid in list(state["trackers"].keys()):
-            t = state["trackers"].get(tid)
-            if not isinstance(t, dict):
-                continue
-            if str(t.get("kind") or "") not in PROXY_ANOMALY_KINDS:
-                continue
-            if tid not in active_proxy_inc_ids:
-                _advance_tracker_clean(
-                    state,
-                    tid,
-                    resolve_checks=policy.proxy_resolve_checks,
-                    now_dt=now_dt,
-                    now_iso=now_iso,
-                    policy=policy,
-                )
+        elif ok is True or status in ("ok", "healthy", "success") or (code is not None and 200 <= code < 500):
+            clean_checks[inc_id] = policy.proxy_resolve_checks
+
+    # 7b. Explicit proxy_anomalies (e.g. proxy_no_route / proxy_route_failed passed in)
+    for anom in proxy_anomalies or ():
+        if not isinstance(anom, dict):
+            continue
+        akind = sanitize_plain_text(anom.get("kind")).lower()
+        if akind not in PROXY_ANOMALY_KINDS:
+            continue
+        asrc = str(anom.get("sourceId") or "").strip()
+        target = (str(anom.get("routeId") or "") if akind == "proxy_route_failed" else "")
+        target = target or normalize_fqdn(anom.get("owner") or anom.get("host")) or sanitize_plain_text(anom.get("id"))
+        if not target:
+            continue
+        route = routes_by_id.get(target, {})
+        dependencies = _sources(anom) | _sources(route)
+        if dependencies & blocked:
+            continue
+        inc_id = f"inc:{akind}:{target}"
+        if anom.get("ok") is True:
+            clean_checks[inc_id] = policy.proxy_resolve_checks
+            continue
+        subjects = _route_subjects([target, *(anom.get("subjects") or ())], route, anom)
+        code = anom.get("code") or anom.get("httpCode")
+        if akind == "proxy_route_failed":
+            code_label = f"HTTPS {code}" if code and int(code) > 0 else "Route failed"
+            title = sanitize_plain_text(anom.get("title")) or f"{target} · {code_label}"
+            sev = "error"
+        else:
+            title = sanitize_plain_text(anom.get("title")) or f"No proxy route for {target}"
+            sev = "warn"
+        detail = sanitize_plain_text(anom.get("detail") or anom.get("summary")) or title
+        muted = is_subject_muted(state, subjects, muted_hosts=muted_hosts)
+        fail(
+            dependencies,
+            inc_id=inc_id,
+            kind=akind,
+            severity=sev,
+            confidence=0.9,
+            title=title,
+            detail=detail,
+            subjects=subjects,
+            subject_name=target,
+            evidence=[{"signal": akind, "sourceId": asrc or SOURCE_ID_ENGINE, "observedAt": now_iso, "detail": detail}],
+            signature=f"{akind}:{target}:{detail}",
+            fail_checks=policy.proxy_fail_checks,
+            fail_min_sec=policy.proxy_fail_min_sec,
+            require_both_checks_and_time=False,
+            muted=muted,
+            flap_subject=target,
+        )
 
     # 8. Baseline-Aware Link Degradation (link_degraded)
+    observed_links = set()
     for iface in interfaces:
+        dependencies = _sources(iface)
+        if dependencies & blocked:
+            continue
         if iface.get("isVirtual") or iface.get("isWireless") is True:
             continue
         iid = str(iface.get("id") or "").strip()
@@ -1822,6 +1832,7 @@ def evaluate_incidents(
         if speed is None:
             continue
         hid = str(iface.get("hostId") or "").strip()
+        observed_links.add(iid)
         host = hosts_by_id.get(hid) or {}
         dname = sanitize_plain_text(host.get("displayName")) or sanitize_plain_text(iface.get("name")) or iid
         iface_name = sanitize_plain_text(iface.get("name")) or iid
@@ -1890,8 +1901,8 @@ def evaluate_incidents(
             subjects = [s for s in (hid, iid) if s]
             muted = is_subject_muted(state, subjects, muted_hosts=muted_hosts)
             detail = f"{format_link_speed(speed)} · normally {format_link_speed(baseline_mbit)}"
-            _advance_tracker_failure(
-                state,
+            fail(
+                dependencies,
                 inc_id=inc_id,
                 kind="link_degraded",
                 severity="warn",
@@ -1912,30 +1923,37 @@ def evaluate_incidents(
                 fail_checks=policy.link_degraded_checks,
                 fail_min_sec=0.0,
                 require_both_checks_and_time=False,
-                now_dt=now_dt,
-                now_iso=now_iso,
                 muted=muted,
-                policy=policy,
-                notifications_out=notifications,
                 flap_subject=iid,
             )
         else:
+            clean_checks[inc_id] = policy.link_resolve_checks
+
+    for iid, baseline in state["linkBaselines"].items():
+        if iid not in observed_links:
+            baseline["candidateStreak"] = baseline["upgradeStreak"] = 0
+
+    # Failure takes precedence over duplicate clean inputs. Missing evidence
+    # breaks either streak but cannot close an open incident.
+    for tid, tracker in list(state["trackers"].items()):
+        if tid in failed_ids:
+            continue
+        if tid in clean_checks and not blocked.intersection(tracker.get("dependencies", ())):
             _advance_tracker_clean(
-                state,
-                inc_id,
-                resolve_checks=policy.link_resolve_checks,
-                now_dt=now_dt,
-                now_iso=now_iso,
-                policy=policy,
+                state, tid, resolve_checks=clean_checks[tid], now_dt=now_dt, now_iso=now_iso,
+                policy=policy, count_flap_on_resolve=not restart_detected and tracker["kind"] != "host_unreachable",
             )
+        elif tracker["state"] == "pending":
+            del state["trackers"][tid]
+        else:
+            tracker["cleanStreak"] = tracker["consecutiveFailures"] = 0
 
     # 9. Meaningful Change Memory: DNS Record Mutations (previous -> current)
     #    Only compare records from non-degraded, non-disabled sources so source
     #    outages never manufacture false DNS change events.
-    excluded_record_sources = _excluded_sources_for_records(coverage)
-    curr_dns_map = _extract_dns_record_map(records, excluded_sources=excluded_record_sources)
+    curr_dns_map = _extract_dns_record_map(records, excluded_sources=blocked)
     known_dns = state["knownDnsRecords"]
-    changed_by_owner_type: dict[tuple[str, str], dict[str, Any]] = {}
+    mutations: dict[tuple[str, str, tuple[str, ...], tuple[str, ...]], dict[str, Any]] = {}
 
     for rec_key, curr_vals in curr_dns_map.items():
         sid, owner, rtype = rec_key
@@ -1944,8 +1962,8 @@ def evaluate_incidents(
         if prev_vals is not None and prev_vals != curr_vals:
             prev_str = ", ".join(prev_vals)
             curr_str = ", ".join(curr_vals)
-            entry = changed_by_owner_type.setdefault(
-                (owner, rtype),
+            entry = mutations.setdefault(
+                (owner, rtype, tuple(prev_vals), tuple(curr_vals)),
                 {
                     "owner": owner,
                     "recordType": rtype,
@@ -1961,11 +1979,11 @@ def evaluate_incidents(
         known_dns[skey] = curr_vals
 
     expires_dns = _format_ts(now_dt + timedelta(hours=policy.change_retention_hours))
-    for (owner, rtype), info in changed_by_owner_type.items():
+    for (owner, rtype, _, _), info in mutations.items():
         _upsert_change(
             state,
             {
-                "id": f"chg:dns_record_changed:{owner}:{rtype}",
+                "id": f"chg:dns_record_changed:{owner}:{rtype}:{','.join(sorted(info['sourceIds']))}",
                 "kind": "dns_record_changed",
                 "subjectId": f"dns:{owner}",
                 "owner": owner,
@@ -1986,6 +2004,8 @@ def evaluate_incidents(
     # 10. Assemble flapping subjects & active incidents (open + muted)
     flapping_subjects: dict[str, dict[str, Any]] = {}
     for sid, timestamps in state["transitions"].items():
+        if blocked.intersection(state["flapContext"].get(sid, {}).get("dependencies", ())):
+            continue
         if len(timestamps) >= policy.flap_threshold:
             flapping_subjects[sid] = {
                 "subjectId": sid,
@@ -1995,15 +2015,13 @@ def evaluate_incidents(
                 "lastTransitionAt": timestamps[-1],
             }
 
-    emitted_incidents: list[dict[str, Any]] = []
+    emitted_incidents = conflicts
     open_host_subjects: set[str] = set()
     for tid in sorted(state["trackers"].keys()):
         t = state["trackers"][tid]
         if not isinstance(t, dict) or t.get("state") != "open":
             continue
-        tkind = str(t.get("kind") or "")
-        # Pause cross-resolver drift display while a DNS source is degraded ("Comparison paused")
-        if tkind == "dns_effective_drift" and degraded_dns_sources:
+        if blocked.intersection(t.get("dependencies", ())):
             continue
         subjects = list(t.get("subjects") or ())
         flap_keys = [str(t["flapSubject"])] if t.get("flapSubject") else subjects
@@ -2024,7 +2042,8 @@ def evaluate_incidents(
             continue
         host = hosts_by_id.get(sid)
         dname = sanitize_plain_text(host.get("displayName")) if isinstance(host, dict) else sid
-        muted = is_subject_muted(state, [sid], muted_hosts=muted_hosts)
+        subjects = state["flapContext"].get(sid, {}).get("subjects", [sid])
+        muted = is_subject_muted(state, subjects, muted_hosts=muted_hosts)
         emitted_incidents.append(
             {
                 "id": f"inc:flapping:{sid}",
@@ -2034,7 +2053,7 @@ def evaluate_incidents(
                 "state": "muted" if muted else "open",
                 "title": f"{dname} is flapping",
                 "detail": f"{finfo['flapCount']} state transitions in the last hour · notifications suppressed",
-                "subjects": [sid],
+                "subjects": list(subjects),
                 "evidence": [
                     {
                         "signal": "flapping",
@@ -2070,10 +2089,11 @@ def evaluate_incidents(
 
     return {
         "incidents": emitted_incidents,
+        "summary": _incident_summary(snapshot, emitted_incidents, effective_muted),
         "changes": sorted_changes,
         "notifications": notifications,
         "flappingSubjects": flapping_subjects,
         "restartDetected": restart_detected,
         "baselineEstablished": False,
-        "suppressedSources": sorted(degraded_sources.keys()),
+        "suppressedSources": sorted(degraded_sources),
     }

@@ -23,9 +23,11 @@ from collectors.incidents import (
     load_incidents_state,
     mute_subject,
     save_incidents_state,
+    snapshot_incident_kind,
     unmute_subject,
 )
-from collectors.snapshot import build_snapshot_v3, compute_summary, validate_snapshot_v3
+from collectors.providers import NeighborObservation, ObservationBatch
+from collectors.snapshot import build_snapshot_v3, validate_snapshot_v3
 
 T0 = datetime(2026, 12, 21, 15, 0, 0, tzinfo=timezone.utc)
 
@@ -525,10 +527,13 @@ class TestIncidentsEngine(unittest.TestCase):
             ["cname_conflict", "dns_dangling_a", "dns_dangling_cname", "dns_effective_drift"],
         )
 
+        agreed = [dict(d, kind="agree", resolvers={
+            rid: {"status": "ok", "answers": ["192.168.1.176"]} for rid in d.get("resolvers", {})
+        }) for d in (drift_diff, dangling_diff, cname_diff, dangling_cname_diff)]
         # Clean check 1: still open (requires 2 consecutive clean checks to auto-resolve!)
         r3 = evaluate_incidents(
             state,
-            _make_snapshot(ts=_ts(90), resolvers=resolvers_ok, dns_diffs=[]),
+            _make_snapshot(ts=_ts(90), resolvers=resolvers_ok, dns_diffs=agreed),
             collector_pid=100,
             boot_id="b1",
         )
@@ -537,7 +542,7 @@ class TestIncidentsEngine(unittest.TestCase):
         # Clean check 2: all 4 auto-resolve with recovery notes!
         r4 = evaluate_incidents(
             state,
-            _make_snapshot(ts=_ts(120), resolvers=resolvers_ok, dns_diffs=[]),
+            _make_snapshot(ts=_ts(120), resolvers=resolvers_ok, dns_diffs=agreed),
             collector_pid=100,
             boot_id="b1",
         )
@@ -708,7 +713,8 @@ class TestIncidentsEngine(unittest.TestCase):
         failed_inc = next(i for i in r2["incidents"] if i["kind"] == "proxy_route_failed")
         self.assertIn("HTTPS 502", failed_inc["title"])
 
-        # 2 clean checks resolve both
+        # Successful probe and a matching observed route confirm both recoveries.
+        routes.append({"id": "route:stale", "hostPatterns": ["stale.lan"], "sourceId": "caddy:yanagiba"})
         evaluate_incidents(state, _make_snapshot(ts=_ts(90), routes=routes), proxy_probes={"route:git.lan": {"ms": 8.0, "code": 200}}, collector_pid=100, boot_id="b1")
         r4 = evaluate_incidents(state, _make_snapshot(ts=_ts(120), routes=routes), proxy_probes={"route:git.lan": {"ms": 8.0, "code": 200}}, collector_pid=100, boot_id="b1")
         self.assertEqual(r4["incidents"], [])
@@ -785,15 +791,9 @@ class TestIncidentsEngine(unittest.TestCase):
         self.assertEqual(bar_alarm_incidents(res["incidents"]), [])
         self.assertEqual(res["notifications"], [])
 
-        # Snapshot v3 compute_summary also excludes muted incident from incidentsCount!
-        summary = compute_summary(
-            hosts=[petty_up],  # check incident count isolation
-            resolvers=[],
-            records=[],
-            dns_diffs=[],
-            routes=[],
-            incidents=res["incidents"],
-        )
+        summary = res["summary"]
+        self.assertEqual(summary["hostsOffline"], 1)
+        self.assertEqual(summary["hostsAttention"], 0)
         self.assertEqual(summary["incidentsCount"], 0)
         self.assertEqual(summary["overallStatus"], "healthy")
 
@@ -948,9 +948,22 @@ class TestIncidentsEngine(unittest.TestCase):
         evaluate_incidents(state, _make_snapshot(ts=_ts(60), hosts=[deba_down]), collector_pid=100, boot_id="b1")
         res = evaluate_incidents(state, _make_snapshot(ts=_ts(90), hosts=[deba_down]), collector_pid=100, boot_id="b1")
 
-        # Incidents integrate cleanly into Snapshot v3 validator
-        snap = build_snapshot_v3([], collected_at=_ts(90), incidents=res["incidents"])
+        # Validate nested incident references against an actual canonical host.
+        batch = ObservationBatch(
+            source_id="local:network", provider_kind="network", started_at=_ts(), finished_at=_ts(), status="ok",
+            observations=(NeighborObservation(ip="192.168.1.20", mac=deba_up["primaryMac"], interface="eth0",
+                                              states=("REACHABLE",), source_id="local:network", observed_at=_ts()),),
+        )
+        canonical = build_snapshot_v3([batch], collected_at=_ts())
+        hid = canonical["hosts"][0]["id"]
+        canonical_state = empty_incidents_state()
+        evaluate_incidents(canonical_state, canonical)
+        for t in (30, 60, 90):
+            result = evaluate_incidents(canonical_state, dict(canonical, hosts=[dict(deba_down, id=hid)]), now=_ts(t))
+        snap = build_snapshot_v3([batch], collected_at=_ts(90), incidents=result["incidents"])
         self.assertEqual(validate_snapshot_v3(snap), [])
+        self.assertEqual(snap["incidents"][0]["subjects"], [hid])
+        self.assertEqual(snap["incidents"][0]["checksConfirmed"], 3)
 
         # Dispatch helper forwards cleanly to injected sender
         sent: list[tuple[str, str]] = []
@@ -984,6 +997,246 @@ class TestIncidentsEngine(unittest.TestCase):
         self.assertEqual(format_duration(3600), "1 hr")
         self.assertEqual(format_duration(4320), "1 hr 12 min")
         self.assertEqual(format_duration(90000), "1 d 1 hr")
+
+
+class TestReviewRegressions(unittest.TestCase):
+    def setUp(self):
+        self.state = empty_incidents_state()
+        self.host = _make_host("host:123456789abc", "edge")
+        self.link = {"id": "if:1", "hostId": self.host["id"], "sourceId": "local:network",
+                     "linkSpeedMbit": 1000, "expectedSpeedMbit": 1000}
+        self.route = {"id": "route:1", "proxyHostId": self.host["id"], "sourceId": "caddy:yanagiba",
+                      "backendHostIds": ["host:abcdef123456"]}
+        self.resolver = {"id": "resolver:a", "hostId": self.host["id"], "sourceId": "pihole:suji", "status": "ok"}
+        self.drift = {"id": "diff:x", "kind": "effective_drift", "owner": "x.lan",
+                      "resolvers": {"resolver:a": {"status": "ok", "answers": ["1.2.3.4"]},
+                                    "resolver:b": {"status": "ok", "answers": []}}}
+        self.agree = dict(self.drift, kind="agree", resolvers={
+            key: {"status": "ok", "answers": []} for key in self.drift["resolvers"]
+        })
+        self.tick(0, hosts=[self.host], interfaces=[self.link])
+
+    def tick(self, seconds, *, policy=IncidentPolicy(), down=(), **kwargs):
+        snap = _make_snapshot(ts=_ts(seconds))
+        for coverage in snap["coverage"]:
+            if coverage["sourceId"] in down:
+                coverage["status"] = "unreachable"
+        for field in list(kwargs):
+            if field in snap or field == "incidents":
+                snap[field] = kwargs.pop(field)
+        return evaluate_incidents(self.state, snap, policy=policy, **kwargs)
+
+    def test_missing_or_incomplete_checks_cannot_resolve_or_bridge_clean_streaks(self):
+        for t in (30, 60):
+            self.tick(t, routes=[dict(self.route, httpCode=502)], dnsDiffs=[self.drift])
+        timeout = dict(self.agree, resolvers=dict(self.agree["resolvers"], **{"resolver:b": {"status": "timeout"}}))
+        partial = dict(self.agree, resolvers={"resolver:a": {"status": "ok"}})
+        for i, diffs in enumerate(([timeout], [timeout], [], [], [partial], [partial], [self.agree], [], [self.agree])):
+            code = 200 if i in (6, 8) else None
+            result = self.tick(90 + i * 30, routes=[dict(self.route, httpCode=code)], dnsDiffs=diffs)
+            self.assertEqual(len(result["incidents"]), 2)
+            self.assertEqual(result["changes"], [])
+        recovered = self.tick(360, routes=[dict(self.route, httpCode=200)], dnsDiffs=[self.agree])
+        self.assertEqual(recovered["incidents"], [])
+        self.assertEqual(len(recovered["changes"]), 2)
+
+    def test_outages_only_gate_dependent_providers_and_hide_open_trackers(self):
+        bad = dict(self.route, httpCode=502)
+        other = dict(bad, id="route:other", sourceId="caddy:other")
+        for t in (30, 60):
+            snap = _make_snapshot(ts=_ts(t), routes=[bad, other])
+            snap["coverage"].append({"providerKind": "proxy", "sourceId": "caddy:other", "status": "unreachable"})
+            result = evaluate_incidents(self.state, snap)
+        self.assertEqual({i["id"] for i in result["incidents"]},
+                         {"inc:source_degraded:caddy:other", "inc:proxy_route_failed:route:1"})
+        for t in (90, 120):
+            result = self.tick(t, down={"caddy:yanagiba"}, routes=[dict(self.route, httpCode=200)])
+            # Missing coverage for the other provider cannot resolve its outage.
+            self.assertEqual([i["kind"] for i in result["incidents"]], ["source_degraded"] * 2)
+            self.assertEqual(result["changes"], [])
+        result = self.tick(150, routes=[bad])
+        route = next(i for i in result["incidents"] if i["kind"] == "proxy_route_failed")
+        self.assertEqual(route["firstSeen"], _ts(30))
+        self.assertEqual(result["notifications"], [])
+
+    def test_network_outage_breaks_pending_streaks_and_suppresses_link_and_host(self):
+        down = dict(self.host, presence="offline")
+        slow = dict(self.link, linkSpeedMbit=100)
+        for t in (30, 60):
+            self.tick(t, hosts=[down])
+        for t in (90, 120):
+            result = self.tick(t, hosts=[down], interfaces=[slow], down={"local:network"})
+            self.assertEqual([i["kind"] for i in result["incidents"]], ["source_degraded"])
+        self.assertEqual(self.tick(150, hosts=[down], interfaces=[slow])["incidents"], [])
+        self.tick(180, hosts=[down], interfaces=[slow])
+        result = self.tick(210, hosts=[down], interfaces=[slow])
+        self.assertEqual({i["kind"] for i in result["incidents"]}, {"host_unreachable", "link_degraded"})
+        result = self.tick(240, down={"local:network"})
+        self.assertEqual([i["kind"] for i in result["incidents"]], ["source_degraded"])
+
+    def test_outage_hides_open_resolver_and_drift_without_recovering_them(self):
+        for t in (30, 60):
+            self.tick(t, resolvers=[self.resolver], dnsDiffs=[self.drift])
+        for t in (90, 120):
+            self.tick(t, resolvers=[dict(self.resolver, status="timeout")])
+        self.assertEqual(len(self.state["trackers"]), 2)
+        for t in (150, 180):
+            result = self.tick(t, down={"pihole:suji"}, resolvers=[self.resolver], dnsDiffs=[self.agree])
+            self.assertEqual([i["kind"] for i in result["incidents"]], ["source_degraded"])
+            self.assertEqual(result["changes"], [])
+
+    def test_restart_breaks_recovery_learning_and_upgrade_streaks(self):
+        learning = {"id": "if:new", "linkSpeedMbit": 100}
+        upgrade = dict(self.link, linkSpeedMbit=2500)
+        for t in (30, 60):
+            self.tick(t, routes=[dict(self.route, httpCode=502)])
+        for t in (75, 90):
+            self.tick(t, routes=[dict(self.route, httpCode=502 if t == 75 else 200)], interfaces=[learning, upgrade])
+        result = self.tick(600, routes=[dict(self.route, httpCode=200)], interfaces=[learning, upgrade])
+        self.assertTrue(result["restartDetected"])
+        self.assertEqual(result["incidents"][0]["kind"], "proxy_route_failed")
+        self.assertEqual(result["changes"], [])
+        self.assertEqual(self.state["transitions"]["route:1"], [_ts(60)])
+        self.assertIsNone(self.state["linkBaselines"]["if:new"]["baselineMbit"])
+        self.assertEqual(self.state["linkBaselines"]["if:1"]["baselineMbit"], 1000)
+
+    def test_boundary_pass_never_records_open_or_resolve_transitions(self):
+        policy = IncidentPolicy(proxy_fail_checks=1, proxy_resolve_checks=1, dns_fail_checks=1,
+                                dns_resolve_checks=1, link_degraded_checks=1, link_resolve_checks=1)
+        result = self.tick(30, restarted=True, policy=policy, routes=[dict(self.route, httpCode=502)],
+                           interfaces=[dict(self.link, linkSpeedMbit=100)], dnsDiffs=[self.drift],
+                           resolvers=[dict(self.resolver, id="resolver:c", status="timeout")])
+        self.assertEqual(len(result["incidents"]), 4)
+        self.assertEqual(self.state["transitions"], {})
+        result = self.tick(60, restarted=True, policy=policy, routes=[dict(self.route, httpCode=200)],
+                           interfaces=[self.link], dnsDiffs=[self.agree], resolvers=[dict(self.resolver, id="resolver:c")])
+        self.assertEqual(result["incidents"], [])
+        self.assertEqual(self.state["transitions"], {})
+
+    def test_duplicates_advance_each_tracker_only_once_and_zero_disables_time_shortcut(self):
+        policy = IncidentPolicy(dns_fail_checks=4, dns_fail_min_sec=0, proxy_fail_checks=4, proxy_fail_min_sec=0)
+        for i in range(1, 5):
+            result = self.tick(i * 30, policy=policy, dnsDiffs=[self.drift] * 4,
+                               routes=[dict(self.route, httpCode=502)] * 4,
+                               proxy_anomalies=[{"kind": "proxy_route_failed", "routeId": "route:1", "code": 502}])
+            self.assertEqual(len(result["incidents"]), 2 if i == 4 else 0)
+        result = self.tick(150, policy=policy, dnsDiffs=[self.agree] * 2, routes=[dict(self.route, httpCode=200)] * 2)
+        self.assertEqual(len(result["incidents"]), 2)
+
+    def test_flap_markers_keep_canonical_muted_host_after_recovery_and_reload(self):
+        policy = IncidentPolicy(flap_threshold=2)
+        mute_subject(self.state, self.host["id"])
+        for t in (30, 60):
+            result = self.tick(t, policy=policy, routes=[dict(self.route, httpCode=502)],
+                               interfaces=[dict(self.link, linkSpeedMbit=100)],
+                               resolvers=[dict(self.resolver, status="timeout")])
+        self.assertEqual(result["notifications"], [])
+        self.assertEqual(len(result["incidents"]), 3)
+        for incident in result["incidents"]:
+            self.assertEqual(incident["state"], "muted")
+            self.assertIn(self.host["id"], incident["subjects"])
+        with tempfile.TemporaryDirectory() as tmp:
+            self.state = load_incidents_state(save_incidents_state(self.state, Path(tmp) / "state"))
+        for t in (90, 120):
+            result = self.tick(t, policy=policy, routes=[dict(self.route, httpCode=200)],
+                               interfaces=[self.link], resolvers=[self.resolver])
+        self.assertEqual(len(result["incidents"]), 3)
+        for marker in result["incidents"]:
+            self.assertEqual((marker["kind"], marker["state"]), ("flapping", "muted"))
+            self.assertIn(self.host["id"], marker["subjects"])
+        route = next(i for i in result["incidents"] if "route:1" in i["subjects"])
+        self.assertIn("host:abcdef123456", route["subjects"])
+        self.assertEqual(result["summary"]["overallStatus"], "healthy")
+
+    def test_preference_mutes_offline_summary_even_before_opening(self):
+        result = self.tick(30, hosts=[dict(self.host, presence="offline")],
+                           host_preferences={self.host["id"]: {"muted": True}})
+        self.assertEqual(result["summary"]["hostsOffline"], 1)
+        self.assertEqual(result["summary"]["hostsAttention"], 0)
+        self.assertEqual(result["summary"]["overallStatus"], "healthy")
+        self.assertEqual(self.tick(60, hosts=[dict(self.host, presence="offline")])["summary"]["overallStatus"],
+                         "degraded")
+
+    def test_unknown_evidence_and_initial_icmp_silence_never_seed_flaps(self):
+        self.state = empty_incidents_state()
+        for i, signal in enumerate(("icmp_timeout", "unsupported", "unsupported", "unsupported")):
+            result = self.tick(30 * i, hosts=[dict(self.host, presence="offline", presenceEvidence=[{"signal": signal}])])
+            self.assertEqual(result["incidents"], [])
+        self.tick(120, hosts=[self.host])
+        self.assertEqual(self.state["transitions"], {})
+
+    def test_full_hour_flap_count_is_not_truncated_at_64(self):
+        for i in range(1, 71):
+            result = self.tick(30 * i, hosts=[dict(self.host, presence="offline" if i % 2 else "online")])
+        self.assertEqual(result["flappingSubjects"][self.host["id"]]["flapCount"], 70)
+
+    def test_arrival_confirmation_is_stable_and_changes_expire_at_boundary(self):
+        guest = _make_host("host:new", "guest", mac="00:11:22:33:44:55")
+        for t in (30, 60, 90):
+            result = self.tick(t, hosts=[guest])
+        self.assertEqual(result["changes"][0]["ts"], _ts(60))
+        self.assertEqual(self.tick(86430, hosts=[guest])["changes"], [])
+
+    def test_distinct_dns_mutations_keep_each_sources_values(self):
+        rows = [{"owner": "x.lan", "type": "A", "value": "1.2.3.4", "sourceId": s}
+                for s in ("pihole:suji", "pihole:aka")]
+        self.tick(30, records=rows)
+        result = self.tick(60, records=[dict(rows[0], value="1.2.3.5"), dict(rows[1], value="1.2.3.6")])
+        self.assertEqual({tuple(c["sourceIds"]): c["current"] for c in result["changes"]},
+                         {("pihole:suji",): "1.2.3.5", ("pihole:aka",): "1.2.3.6"})
+        self.assertEqual(self.tick(86460)["changes"], [])
+
+    def test_snapshot_three_claimants_keep_phase_one_conflict_id_and_hosts(self):
+        ts = _ts(30)
+        batch = ObservationBatch(
+            source_id="local:network", provider_kind="network", started_at=ts, finished_at=ts, status="ok",
+            observations=tuple(
+                NeighborObservation(ip="192.168.1.99", mac=f"00:11:22:33:44:0{i}", interface="eth0",
+                                    states=("REACHABLE",), source_id="local:network", observed_at=ts)
+                for i in range(3)
+            ),
+        )
+        snapshot = build_snapshot_v3([batch], collected_at=ts)
+        result = evaluate_incidents(self.state, snapshot)
+        self.assertEqual(len(result["incidents"]), 1)
+        conflict = result["incidents"][0]
+        self.assertEqual(conflict["id"], snapshot["incidents"][0]["id"])
+        self.assertEqual(conflict["subjects"], sorted(h["id"] for h in snapshot["hosts"]))
+        self.assertEqual(result["summary"]["hostsAttention"], 3)
+        self.assertEqual(result["summary"]["incidentsCount"], 1)
+
+    def test_stale_resolver_and_partial_coverage_are_indeterminate(self):
+        for t in (30, 60):
+            self.tick(t, resolvers=[dict(self.resolver, status="timeout")])
+        for t in (90, 120):
+            result = self.tick(t, resolvers=[dict(self.resolver, fresh=False)])
+            self.assertEqual(result["changes"], [])
+        for t in (150, 180):
+            snapshot = _make_snapshot(ts=_ts(t), resolvers=[self.resolver])
+            for source in snapshot["coverage"]:
+                if source["sourceId"] == self.resolver["sourceId"]:
+                    source["status"] = "partial"
+            result = evaluate_incidents(self.state, snapshot)
+            self.assertEqual(result["changes"], [])
+        self.assertIn("inc:resolver_unreachable:resolver:a", self.state["trackers"])
+
+    def test_fixture_vocabulary_and_single_conflict_per_normalized_ip(self):
+        self.assertEqual(snapshot_incident_kind("dns_effective_drift"), "SOURCE_DRIFT")
+        self.assertEqual(snapshot_incident_kind("dns_dangling_a"), "DNS_DANGLING_A_AAAA")
+        self.assertEqual(snapshot_incident_kind("proxy_route_failed"), "PROXY_ROUTE_FAILED")
+        hosts = [_make_host(f"host:{i:012x}", "box", ip="fd00::1", mac=f"00:11:22:33:44:0{i}") for i in range(3)]
+        rows = [{"id": "inc:conflict", "kind": "IP_CONFLICT", "severity": "error", "state": "open",
+                 "subjects": ["ip:fd00:0::1", hosts[i]["id"]]} for i in range(2)]
+        result = self.tick(30, hosts=hosts, incidents=rows)
+        self.assertEqual(result["summary"]["incidentsCount"], 1)
+        self.assertEqual(result["summary"]["hostsAttention"], 3)
+        self.assertEqual(set(result["incidents"][0]["subjects"]), {h["id"] for h in hosts})
+        self.assertEqual(len(result["incidents"][0]["macs"]), 3)
+        canonical = dict(rows[0], subjects=[h["id"] for h in hosts])
+        again = self.tick(60, hosts=hosts, incidents=[canonical, canonical])
+        self.assertEqual(len(again["incidents"]), 1)
+        self.assertEqual(again["incidents"][0]["subjects"], canonical["subjects"])
+        self.assertEqual(again["incidents"][0]["id"], canonical["id"])
 
 
 if __name__ == "__main__":

@@ -6,13 +6,20 @@ model:
   - Detects locally-administered / randomized MACs (second hex digit in
     {'2','6','a','e'}), never guesses vendor from them, and never merges two
     concurrently online MACs.
+  - Centralizes IP-conflict detection across all observation sources
+    (interfaces, neighbors, controller clients, DHCP leases, and mDNS), leaving
+    ambiguous IP ownership unresolved and emitting host-scoped address IDs.
+  - Partitions grouped mDNS advertisements by established address ownership so
+    randomized-MAC hosts stay isolated.
+  - Anchors canonical host IDs to NIC-state-independent permanent identifiers.
   - Demotes junk/placeholder names (including Home Assistant 32-hex .local
     UUIDs, hex/UUID blobs, ISP PTRs, UNIX?, unknown device, '—') to technical
     aliases and extracts sanitized mDNS friendly names with full \\DDD unescaping.
   - Excludes virtual/container interfaces and link-local/multicast/loopback
     addresses from physical LAN host inventory.
-  - Implements an honest, evidence-weighted presence model where ICMP timeout
-    and neighbor STALE never mark a host offline.
+  - Implements an honest, freshness-aware presence model (plus downgrade
+    hysteresis helper) where ICMP timeout, stale batches, and neighbor STALE
+    never falsely mark a host offline or online.
 """
 from __future__ import annotations
 
@@ -21,6 +28,7 @@ import ipaddress
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from collectors.providers import (
@@ -102,6 +110,35 @@ MAC_VENDORS: dict[str, str] = {
 }
 
 IOT_VENDORS: frozenset[str] = frozenset({"Sonos", "Espressif"})
+
+# Exact device-kind role classification (token / phrase exact matching, never substrings!)
+_INFRA_KIND_PHRASES: frozenset[str] = frozenset(
+    {
+        "gateway",
+        "router",
+        "switch",
+        "access point",
+        "wireless access point",
+        "wifi ap",
+        "unifi ap",
+        "firewall",
+        "modem",
+        "network switch",
+        "managed switch",
+    }
+)
+_INFRA_KIND_TOKENS: frozenset[str] = frozenset(
+    {"gateway", "router", "switch", "ap", "wap", "firewall", "modem"}
+)
+_WORKSTATION_KIND_TOKENS: frozenset[str] = frozenset(
+    {"laptop", "desktop", "workstation", "notebook", "macbook", "imac", "pc"}
+)
+_PERSONAL_KIND_TOKENS: frozenset[str] = frozenset(
+    {"phone", "iphone", "smartphone", "tablet", "ipad", "watch", "wearable", "handheld"}
+)
+_IOT_KIND_TOKENS: frozenset[str] = frozenset(
+    {"iot", "tv", "speaker", "printer", "scanner", "camera", "thermostat", "sensor", "bulb", "plug"}
+)
 
 # ---------------------------------------------------------------------------
 # Junk, placeholder, UUID, and noise patterns
@@ -202,6 +239,7 @@ _DASHED_IP_PTR_RE = re.compile(
     re.I,
 )
 _AVAHI_ESCAPE_RE = re.compile(r"\\(\d{3}|[\\.;])")
+_WORD_TOKENS_RE = re.compile(r"[a-z0-9]+")
 
 _IOT_SERVICES: frozenset[str] = frozenset(
     {
@@ -243,6 +281,36 @@ _NOISE_MDNS_SERVICES: frozenset[str] = frozenset(
         "_ghp._tcp",
     }
 )
+
+_FRIENDLY_SERVICE_LABELS: dict[str, str] = {
+    "_ssh._tcp": "SSH",
+    "_sftp-ssh._tcp": "SFTP",
+    "_http._tcp": "HTTP",
+    "_https._tcp": "HTTPS",
+    "_smb._tcp": "SMB",
+    "_nfs._tcp": "NFS",
+    "_home-assistant._tcp": "Home Assistant",
+    "_esphomelib._tcp": "ESPHome",
+    "_sonos._tcp": "Sonos",
+    "_ipp._tcp": "Printer",
+    "_ipps._tcp": "Printer",
+    "_printer._tcp": "Printer",
+    "_uscans._tcp": "Scanner",
+    "_uscan._tcp": "Scanner",
+    "_workstation._tcp": "Workstation",
+    "_companion-link._tcp": "Companion Link",
+    "_airplay._tcp": "AirPlay",
+    "_raop._tcp": "AirPlay Audio",
+    "_androidtvremote2._tcp": "Android TV",
+    "_googlecast._tcp": "Google Cast",
+    "_spotify-connect._tcp": "Spotify Connect",
+}
+
+# Maximum distance between the lower 3 octets of two same-OUI NICs to treat
+# them as corroborated dual-NIC hardware on the same physical machine (e.g.
+# Raspberry Pi eth0/wlan0 differ by 1; multi-port NICs differ by 1..4).
+MAX_ADJACENT_NIC_DISTANCE = 16
+
 
 # ---------------------------------------------------------------------------
 # Sanitization & Avahi/mDNS unescaping
@@ -337,7 +405,6 @@ def normalize_fqdn(name: object) -> str | None:
             continue
         low = label.lower()
         if low.startswith("_"):
-            # Preserve DNS-SD / SRV underscore prefixes as ASCII lowercase.
             if not all(33 <= ord(c) < 127 for c in low):
                 return None
             out_labels.append(low)
@@ -453,7 +520,6 @@ def normalize_mac(mac: object) -> str | None:
         return None
     first_octet = int(norm[:2], 16)
     if first_octet & 0x01:
-        # Multicast bit set — not a valid unicast host interface address.
         return None
     return norm
 
@@ -476,6 +542,19 @@ def lookup_mac_vendor(mac: object) -> str | None:
     if not norm or is_randomized_mac(norm):
         return None
     return MAC_VENDORS.get(norm[:8])
+
+
+def _are_adjacent_same_oui_macs(mac_a: str, mac_b: str) -> bool:
+    """True when two non-randomized MACs share the exact 3-octet OUI and have adjacent NIC IDs."""
+    if not mac_a or not mac_b or mac_a == mac_b:
+        return False
+    if is_randomized_mac(mac_a) or is_randomized_mac(mac_b):
+        return False
+    if mac_a[:8] != mac_b[:8]:
+        return False
+    nic_a = int(mac_a[9:].replace(":", ""), 16)
+    nic_b = int(mac_b[9:].replace(":", ""), 16)
+    return 0 < abs(nic_a - nic_b) <= MAX_ADJACENT_NIC_DISTANCE
 
 
 # ---------------------------------------------------------------------------
@@ -503,7 +582,6 @@ def _is_serialish(text: str) -> bool:
     base = text.removesuffix(".local")
     if not _SERIALISH_RE.match(base):
         return False
-    # Check the suffix after any '_' or '-' or the whole token for dense mixed upper+digits
     part = base.split("_", 1)[-1] if "_" in base else base
     digits = sum(c.isdigit() for c in part)
     uppers = sum(c.isupper() for c in part)
@@ -543,7 +621,6 @@ def is_junk_or_placeholder_name(name: object) -> bool:
     if _is_serialish(s):
         return True
     if " " not in s and _OPAQUE_BASE64_RE.match(s):
-        # High-entropy opaque token (e.g. Google CrossDevice pairing key)
         has_upper = any(c.isupper() for c in s)
         has_lower = any(c.islower() for c in s)
         has_digit = any(c.isdigit() for c in s)
@@ -556,6 +633,21 @@ def short_dns_label(fqdn: str) -> str:
     """Extract the human-facing leftmost label of a local FQDN."""
     norm = normalize_fqdn(fqdn) or sanitize_plain_text(fqdn).lower().rstrip(".")
     return norm.split(".", 1)[0] if norm else ""
+
+
+def clean_service_display_name(candidate: str | None, service_type: str) -> str:
+    """Return a clean, placeholder-free display name for a discovered service."""
+    cand = sanitize_plain_text(candidate)
+    if cand and not is_junk_or_placeholder_name(cand):
+        return cand
+    stype = sanitize_plain_text(service_type).lower()
+    if stype in _FRIENDLY_SERVICE_LABELS:
+        return _FRIENDLY_SERVICE_LABELS[stype]
+    # Derive a clean fallback from '_foo._tcp' -> 'foo'
+    token = stype.split(".", 1)[0].lstrip("_")
+    if token and not is_junk_or_placeholder_name(token):
+        return token
+    return "service"
 
 
 def extract_mac_from_mdns(obs: MdnsObservation) -> str | None:
@@ -590,18 +682,11 @@ def extract_mac_from_mdns(obs: MdnsObservation) -> str | None:
 
 
 def extract_mdns_friendly_name(obs: MdnsObservation) -> tuple[str | None, int]:
-    """Return ``(friendly_name, quality_rank)`` from an mDNS observation.
-
-    Higher rank wins when one host advertises multiple mDNS services (e.g.
-    Home Assistant advertising both ``_home-assistant._tcp`` and an add-on's
-    ``_esphomebuilder._tcp``, or an Android TV advertising both
-    ``_androidtvremote2._tcp`` and ``_googcrossdevice._tcp``).
-    """
+    """Return ``(friendly_name, quality_rank)`` from an mDNS observation."""
     stype = (obs.service_type or "").strip().lower()
     instance = sanitize_plain_text(obs.instance_name)
     txt = {str(k).lower(): sanitize_plain_text(v) for k, v in (obs.txt or {}).items()}
 
-    # 1. Home Assistant: never use 32-hex <uuid>.local; use location_name / instance.
     if stype == "_home-assistant._tcp":
         loc = txt.get("location_name") or txt.get("friendly_name") or instance
         if loc and not is_junk_or_placeholder_name(loc):
@@ -610,7 +695,6 @@ def extract_mdns_friendly_name(obs: MdnsObservation) -> tuple[str | None, int]:
             return f"Home Assistant · {loc}", 100
         return "Home Assistant", 95
 
-    # 2. Sonos room name hidden after '@' in RINCON_<mac>01400@Room
     if stype == "_sonos._tcp":
         m = _SONOS_RINCON_RE.match(instance)
         if m and m.group("room"):
@@ -618,7 +702,6 @@ def extract_mdns_friendly_name(obs: MdnsObservation) -> tuple[str | None, int]:
             if room and not is_junk_or_placeholder_name(room):
                 return room, 95
 
-    # 3. Android TV / Chromecast: prefer TXT fn or clean _androidtvremote2 instance
     if stype in ("_androidtvremote2._tcp", "_googlecast._tcp"):
         fn = txt.get("fn")
         if fn and not is_junk_or_placeholder_name(fn):
@@ -630,7 +713,6 @@ def extract_mdns_friendly_name(obs: MdnsObservation) -> tuple[str | None, int]:
             return md, 55
         return None, 0
 
-    # 4. ESPHome devices (not HA addons)
     if stype == "_esphomelib._tcp":
         fn = txt.get("friendly_name")
         if fn and not is_junk_or_placeholder_name(fn):
@@ -639,7 +721,6 @@ def extract_mdns_friendly_name(obs: MdnsObservation) -> tuple[str | None, int]:
             return instance, 80
         return None, 0
 
-    # 5. Printers / scanners
     if stype in ("_ipps._tcp", "_ipp._tcp", "_printer._tcp", "_uscans._tcp", "_uscan._tcp"):
         ty = txt.get("ty")
         if ty:
@@ -651,28 +732,24 @@ def extract_mdns_friendly_name(obs: MdnsObservation) -> tuple[str | None, int]:
             return cleaned, 78
         return None, 0
 
-    # 6. Workstations / SSH / SMB
     if stype in ("_workstation._tcp", "_ssh._tcp", "_sftp-ssh._tcp", "_smb._tcp"):
         cleaned = _BRACKET_MAC_RE.sub("", instance).strip()
         if cleaned and not is_junk_or_placeholder_name(cleaned):
             return cleaned, 75
         return None, 0
 
-    # 7. Apple companion / AirPlay
     if stype in ("_companion-link._tcp", "_airplay._tcp", "_raop._tcp"):
         cleaned = _BRACKET_MAC_RE.sub("", instance).strip()
         if cleaned and not is_junk_or_placeholder_name(cleaned):
             return cleaned, 70
         return None, 0
 
-    # 8. Suppress noisy pairing/mesh services unless they carry a clean TXT fn
     if stype in _NOISE_MDNS_SERVICES:
         fn = txt.get("fn")
         if fn and not is_junk_or_placeholder_name(fn):
             return fn, 40
         return None, 0
 
-    # 9. Generic fallback (demote HA add-ons like esphomebuilder below HA itself)
     is_addon = txt.get("ha_addon") == "1"
     for key in ("location_name", "friendly_name", "fn", "ty", "md"):
         val = txt.get(key)
@@ -685,7 +762,7 @@ def extract_mdns_friendly_name(obs: MdnsObservation) -> tuple[str | None, int]:
 
 
 # ---------------------------------------------------------------------------
-# Honest presence model
+# Honest presence model + downgrade hysteresis
 # ---------------------------------------------------------------------------
 
 STRONG_POSITIVE_SIGNALS: frozenset[str] = frozenset(
@@ -707,6 +784,7 @@ MEDIUM_POSITIVE_SIGNALS: frozenset[str] = frozenset(
         "mdns_resolved",
         "dhcp_active_lease",
         "recent_query",
+        "recent_client",
     }
 )
 CAPABLE_NEGATIVE_SIGNALS: frozenset[str] = frozenset(
@@ -717,16 +795,45 @@ CAPABLE_NEGATIVE_SIGNALS: frozenset[str] = frozenset(
 )
 
 
+def _parse_iso_utc(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    s = str(ts).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_expired(expires_at: str | None, now_dt: datetime | None) -> bool:
+    exp_dt = _parse_iso_utc(expires_at)
+    if exp_dt is None or now_dt is None:
+        return False
+    return exp_dt <= now_dt
+
+
 def evaluate_presence(evidence: Iterable[dict[str, Any]]) -> str:
-    """Compute honest presence state from weighted evidence.
+    """Compute honest presence state from weighted fresh evidence.
 
     Guarantees:
       - ICMP timeout (``icmp_timeout``) NEVER marks a host ``offline``.
       - Neighbor ``STALE`` / ``DELAY`` / ``PROBE`` NEVER marks a host ``offline``.
       - Single passive neighbor ``FAILED`` NEVER marks a host ``offline``.
-      - Positive evidence always beats stale/negative signals.
+      - Stale batch observations (``stale_observation``) NEVER mark a host ``online``.
+      - Positive fresh evidence always beats stale/negative signals.
     """
-    signals = {str(e.get("signal") or "") for e in evidence if isinstance(e, dict)}
+    signals = {
+        str(e.get("signal") or "")
+        for e in evidence
+        if isinstance(e, dict) and not e.get("stale")
+    }
     if signals & STRONG_POSITIVE_SIGNALS:
         return "online"
     if signals & MEDIUM_POSITIVE_SIGNALS:
@@ -734,6 +841,34 @@ def evaluate_presence(evidence: Iterable[dict[str, Any]]) -> str:
     if signals & CAPABLE_NEGATIVE_SIGNALS:
         return "offline"
     return "unknown"
+
+
+def apply_presence_hysteresis(
+    raw_presence: str,
+    previous_state: dict[str, Any] | None,
+    *,
+    min_offline_polls: int = 3,
+) -> tuple[str, dict[str, Any]]:
+    """Debounce downgrades to ``offline`` while applying positive upgrades immediately.
+
+    Returns ``(effective_presence, next_state)`` where ``next_state`` can be
+    persisted across collector ticks.
+    """
+    prev = previous_state if isinstance(previous_state, dict) else {}
+    prev_presence = str(prev.get("presence") or "unknown")
+    absent_streak = int(prev.get("absentStreak") or 0)
+
+    if raw_presence in ("online", "seen_recently"):
+        return raw_presence, {"presence": raw_presence, "absentStreak": 0}
+
+    if raw_presence == "offline":
+        next_streak = absent_streak + 1
+        if prev_presence != "offline" and next_streak < max(1, min_offline_polls):
+            return "unknown", {"presence": "unknown", "absentStreak": next_streak}
+        return "offline", {"presence": "offline", "absentStreak": next_streak}
+
+    # raw_presence == "unknown"
+    return "unknown", {"presence": "unknown", "absentStreak": 0}
 
 
 # ---------------------------------------------------------------------------
@@ -764,22 +899,18 @@ def select_display_name(
 
     Never returns ``UNIX?``, ``unknown device``, raw hex UUID blobs, or ``—``.
     """
-    # 1. User alias
     alias = sanitize_plain_text(user_alias)
     if alias and not is_junk_or_placeholder_name(alias):
         return alias, "user_alias"
 
-    # 2. Verified hostname / client name
     for raw in verified_hostnames:
         cand = sanitize_plain_text(raw)
         if not cand or is_junk_or_placeholder_name(cand):
             continue
-        # Strip .local / domain suffix for clean display when single-word hostname
         label = cand.split(".", 1)[0] if (" " not in cand and "." in cand) else cand
         if label and not is_junk_or_placeholder_name(label):
             return label, "verified_hostname"
 
-    # 3. Reliable local DNS (non-ISP, non-junk)
     for raw in local_dns_names:
         fqdn = normalize_fqdn(raw)
         if not fqdn or is_junk_or_placeholder_name(fqdn):
@@ -788,7 +919,6 @@ def select_display_name(
         if label and not is_junk_or_placeholder_name(label):
             return label, "local_dns"
 
-    # 4. Sanitized mDNS friendly name (highest quality rank wins)
     ranked = sorted(
         (
             (rank, sanitize_plain_text(name))
@@ -801,17 +931,14 @@ def select_display_name(
         if cand and not is_junk_or_placeholder_name(cand):
             return cand, "mdns_friendly"
 
-    # 5. Verified vendor + IP (strictly forbidden for randomized MACs)
     clean_vendor = sanitize_plain_text(vendor) if not randomized_mac else ""
     clean_ip = sanitize_plain_text(primary_ip)
     if clean_vendor and clean_ip:
         return f"{clean_vendor} {clean_ip}", "vendor_ip"
 
-    # 6. Full IP
     if clean_ip:
         return clean_ip, "ip"
 
-    # 7. Full MAC
     clean_mac = normalize_mac(primary_mac)
     if clean_mac:
         return clean_mac, "mac"
@@ -838,9 +965,9 @@ class _HostAccumulator:
         self.is_gateway: bool = False
         self.is_resolver: bool = False
         self.is_proxy_edge: bool = False
-        self.macs: dict[str, dict[str, Any]] = {}  # mac -> iface metadata
-        self.local_ifaces: dict[str, dict[str, Any]] = {}  # ifname -> iface metadata
-        self.addresses: dict[str, dict[str, Any]] = {}  # canonical ip -> addr metadata
+        self.macs: dict[str, dict[str, Any]] = {}
+        self.local_ifaces: dict[str, dict[str, Any]] = {}
+        self.addresses: dict[str, dict[str, Any]] = {}
         self.verified_hostnames: list[str] = []
         self.local_dns_names: list[str] = []
         self.mdns_friendly: list[tuple[str, int]] = []
@@ -851,6 +978,9 @@ class _HostAccumulator:
         self.provenances: set[str] = set()
         self.explicit_vendor: str | None = None
         self.device_kinds: set[str] = set()
+        self.provider_identities: dict[tuple[str, str], dict[str, str]] = {}
+        self.uplink_ref: str | None = None
+        self.uplink_source: str | None = None
         self.first_seen: str = observed_at
         self.last_seen: str = observed_at
 
@@ -912,8 +1042,8 @@ class _HostAccumulator:
                 existing["prefixLen"] = prefix_len
             if iface_key and not existing["ifaceKey"]:
                 existing["ifaceKey"] = iface_key
-            if not temporary:
-                existing["temporary"] = False
+            if temporary:
+                existing["temporary"] = True
 
     def add_mac(
         self,
@@ -982,20 +1112,30 @@ class _HostAccumulator:
         source_id: str,
         observed_at: str,
         detail: str = "",
+        *,
+        stale: bool = False,
     ) -> None:
-        sig_key = (signal, source_id, detail)
+        effective_signal = "stale_observation" if stale else signal
+        effective_strength = "weak" if stale else strength
+        sig_key = (effective_signal, source_id, detail, bool(stale))
         for existing in self.evidence:
-            if (existing["signal"], existing["sourceId"], existing["detail"]) == sig_key:
+            if (
+                existing["signal"],
+                existing["sourceId"],
+                existing["detail"],
+                bool(existing.get("stale")),
+            ) == sig_key:
                 return
-        self.evidence.append(
-            {
-                "signal": signal,
-                "strength": strength,
-                "sourceId": source_id,
-                "observedAt": observed_at,
-                "detail": sanitize_plain_text(detail),
-            }
-        )
+        entry: dict[str, Any] = {
+            "signal": effective_signal,
+            "strength": effective_strength,
+            "sourceId": source_id,
+            "observedAt": observed_at,
+            "detail": sanitize_plain_text(detail),
+        }
+        if stale:
+            entry["stale"] = True
+        self.evidence.append(entry)
 
     def absorb(self, other: "_HostAccumulator") -> None:
         if other is self:
@@ -1026,7 +1166,12 @@ class _HostAccumulator:
             self.aliases.setdefault(key, alias)
         for ev in other.evidence:
             self.add_evidence(
-                ev["signal"], ev["strength"], ev["sourceId"], ev["observedAt"], ev["detail"]
+                ev["signal"],
+                ev["strength"],
+                ev["sourceId"],
+                ev["observedAt"],
+                ev["detail"],
+                stale=bool(ev.get("stale")),
             )
         for skey, svc in other.services.items():
             self.services.setdefault(skey, svc)
@@ -1035,6 +1180,11 @@ class _HostAccumulator:
         if not self.explicit_vendor and other.explicit_vendor:
             self.explicit_vendor = other.explicit_vendor
         self.device_kinds |= other.device_kinds
+        for pk, pv in other.provider_identities.items():
+            self.provider_identities.setdefault(pk, pv)
+        if not self.uplink_ref and other.uplink_ref:
+            self.uplink_ref = other.uplink_ref
+            self.uplink_source = other.uplink_source
         if other.first_seen and (not self.first_seen or other.first_seen < self.first_seen):
             self.first_seen = other.first_seen
         if other.last_seen and (not self.last_seen or other.last_seen > self.last_seen):
@@ -1051,6 +1201,9 @@ class IdentityResolutionResult:
     host_by_ip: dict[str, str]
     host_by_mac: dict[str, str]
     host_by_name: dict[str, str]
+    host_ids_by_fqdn: dict[str, set[str]]
+    host_ids_by_short: dict[str, set[str]]
+    host_by_client_id: dict[tuple[str, str], str]
     local_host_id: str | None
     gateway_host_id: str | None
     conflicts: list[dict[str, Any]]
@@ -1094,13 +1247,57 @@ def _pick_primary_mac(macs: dict[str, dict[str, Any]]) -> str | None:
     return ranked[0]["mac"]
 
 
+def _compute_identity_anchor(acc: _HostAccumulator, primary_ip: str | None) -> str:
+    """Compute a NIC-state-independent canonical identity anchor.
+
+    Unlike ``primary_mac`` (which prefers whichever NIC is currently ``up``),
+    this anchor sorts permanent MACs lexicographically so active-NIC switches
+    on a multi-homed machine NEVER rotate its canonical host ID.
+    """
+    global_macs = sorted(m for m, info in acc.macs.items() if not info["randomizedMac"])
+    rand_macs = sorted(m for m, info in acc.macs.items() if info["randomizedMac"])
+    lan_ips = sorted(acc.addresses.keys())
+
+    if acc.is_local_host:
+        # The collector has exactly one local machine, even with removable NICs.
+        return "local:self"
+
+    if global_macs:
+        return f"mac:{global_macs[0]}"
+    if rand_macs:
+        return f"rmac:{rand_macs[0]}"
+    if lan_ips:
+        return f"ip:{lan_ips[0]}"
+    return f"ip:{primary_ip or acc.temp_key}"
+
+
+def _classify_device_kind(raw_kind: str) -> str | None:
+    """Classify a device_kind string via exact normalized phrase/token matching."""
+    low = sanitize_plain_text(raw_kind).lower()
+    if not low:
+        return None
+    if low in _INFRA_KIND_PHRASES:
+        return "infra"
+    tokens = set(_WORD_TOKENS_RE.findall(low))
+    if tokens & _INFRA_KIND_TOKENS:
+        return "infra"
+    if tokens & _WORKSTATION_KIND_TOKENS:
+        return "workstation"
+    if tokens & _PERSONAL_KIND_TOKENS:
+        return "personal"
+    if tokens & _IOT_KIND_TOKENS:
+        return "iot"
+    return None
+
+
 def _infer_role(acc: _HostAccumulator, randomized: bool, vendor: str | None) -> str:
     if acc.is_gateway or acc.is_resolver or acc.is_proxy_edge:
         return "infra"
-    for dk in acc.device_kinds:
-        low = dk.lower()
-        if any(k in low for k in ("gateway", "router", "switch", "access point", "ap")):
-            return "infra"
+    # Check explicit controller device kinds using exact token matching (never substring!)
+    kind_roles = {r for dk in acc.device_kinds if (r := _classify_device_kind(dk)) is not None}
+    for tier in ("infra", "workstation", "personal", "iot"):
+        if tier in kind_roles:
+            return tier
     service_types = {str(s.get("serviceType") or "").lower() for s in acc.services.values()}
     if acc.is_local_host:
         return "workstation"
@@ -1128,6 +1325,8 @@ def resolve_identities(
     *,
     user_aliases: dict[str, str] | None = None,
     extra_evidence: dict[str, list[dict[str, Any]]] | None = None,
+    previous_presence: dict[str, dict[str, Any]] | None = None,
+    known_host_anchors: dict[str, str] | None = None,
     now_iso: str | None = None,
 ) -> IdentityResolutionResult:
     """Resolve observation batches into canonical Host, Interface, and Address lists.
@@ -1140,19 +1339,30 @@ def resolve_identities(
         Optional user-supplied display name overrides keyed by ``mac:<mac>``,
         ``ip:<ip>``, or ``host:<id>``.
     extra_evidence:
-        Optional supplemental evidence lists keyed by canonical IP or MAC (for
-        instance, an on-demand ping timeout or TCP reachability check).
+        Optional supplemental evidence lists keyed by canonical IP or MAC.
+    previous_presence:
+        Optional prior per-host presence hysteresis state keyed by ``host:<id>``.
+    known_host_anchors:
+        Optional mapping of persisted anchor/MAC keys to canonical ``host:<id>``
+        values for cross-revision identity reconciliation.
     """
     now = now_iso or utc_now_iso()
+    now_dt = _parse_iso_utc(now)
     aliases_map = {str(k).lower(): str(v) for k, v in (user_aliases or {}).items()}
+    anchor_map = {str(k).lower(): str(v) for k, v in (known_host_anchors or {}).items()}
     batch_list = list(batches)
 
     accumulators: list[_HostAccumulator] = []
     by_mac: dict[str, _HostAccumulator] = {}
     by_ip: dict[str, _HostAccumulator] = {}
     local_acc: _HostAccumulator | None = None
-    conflicts: list[dict[str, Any]] = []
+
+    # Centralized IP-conflict tracking across ALL observation sources:
+    # conflict_ips: IPs claimed by >=2 distinct MACs (or split across >=2 hosts)
+    # conflict_records: keyed by IP so 3+ MACs aggregate into ONE conflict entry
     conflict_ips: set[str] = set()
+    conflict_records: dict[str, dict[str, Any]] = {}
+    ip_mac_claimants: dict[str, set[str]] = {}
 
     def _new_acc(key: str, ts: str) -> _HostAccumulator:
         acc = _HostAccumulator(key, ts or now)
@@ -1178,48 +1388,91 @@ def resolve_identities(
             accumulators.remove(source)
         return target
 
-    # Gather observations by type from non-disabled batches.
-    iface_obs: list[InterfaceObservation] = []
-    neigh_obs: list[NeighborObservation] = []
-    client_obs: list[ClientObservation] = []
-    mdns_obs: list[MdnsObservation] = []
-    lease_obs: list[DhcpLeaseObservation] = []
-    dns_obs: list[DnsRecordObservation] = []
-    resolver_obs: list[ResolverStatusObservation] = []
-    route_obs: list[ProxyRouteObservation] = []
+    def _resolve_claim_accumulator(
+        nip: NormalizedIP | None,
+        mac: str | None,
+        *,
+        source_id: str,
+        observed_at: str,
+        owner: _HostAccumulator | None = None,
+    ) -> _HostAccumulator | None:
+        """Register one claim. Only undisputed IPs can identify a host on their own."""
+        ip = nip.ip if nip else None
+        if ip in conflict_ips and not mac and owner is None:
+            return None
+        prior = by_ip.get(ip) if ip else None
+        acc = owner or (by_mac.get(mac) if mac else None)
+        if prior and prior is not acc:
+            if acc is None and (not mac or not prior.macs or mac in prior.macs):
+                acc = prior
+            elif acc and not prior.macs and not prior.is_local_host:
+                acc = _merge_acc(acc, prior)
+        if acc is None:
+            acc = _new_acc(f"mac:{mac}" if mac else f"ip:{ip}", observed_at)
+        if mac:
+            by_mac[mac] = acc
+        if not ip:
+            return acc
+
+        macs = ip_mac_claimants.setdefault(ip, set())
+        if mac:
+            macs.add(mac)
+        if ip in conflict_ips or (ip in by_ip and by_ip[ip] is not acc):
+            conflict_ips.add(ip)
+            by_ip.pop(ip, None)
+            rec = conflict_records.setdefault(ip, {
+                "kind": "ip_conflict", "ip": ip, "sourceId": source_id,
+                "observedAt": observed_at, "provenance": "derived",
+            })
+            rec["macs"] = sorted(macs)
+            rec["observedAt"] = max(observed_at, rec["observedAt"])
+        else:
+            by_ip[ip] = acc
+        return acc
+
+    # Gather observations tagged with batch staleness (skip disabled batches)
+    iface_obs: list[tuple[InterfaceObservation, bool]] = []
+    neigh_obs: list[tuple[NeighborObservation, bool]] = []
+    client_obs: list[tuple[ClientObservation, bool]] = []
+    mdns_obs: list[tuple[MdnsObservation, bool]] = []
+    lease_obs: list[tuple[DhcpLeaseObservation, bool]] = []
+    dns_obs: list[tuple[DnsRecordObservation, bool]] = []
+    resolver_obs: list[tuple[ResolverStatusObservation, bool]] = []
+    route_obs: list[tuple[ProxyRouteObservation, bool]] = []
 
     for batch in batch_list:
         if batch.status == "disabled":
             continue
+        is_stale = batch.status not in ("ok", "partial")
         for obs in batch.observations:
             if isinstance(obs, InterfaceObservation):
-                iface_obs.append(obs)
+                iface_obs.append((obs, is_stale))
             elif isinstance(obs, NeighborObservation):
-                neigh_obs.append(obs)
+                neigh_obs.append((obs, is_stale))
             elif isinstance(obs, ClientObservation):
-                client_obs.append(obs)
+                client_obs.append((obs, is_stale))
             elif isinstance(obs, MdnsObservation):
-                mdns_obs.append(obs)
+                mdns_obs.append((obs, is_stale))
             elif isinstance(obs, DhcpLeaseObservation):
-                lease_obs.append(obs)
+                lease_obs.append((obs, is_stale))
             elif isinstance(obs, DnsRecordObservation):
-                dns_obs.append(obs)
+                dns_obs.append((obs, is_stale))
             elif isinstance(obs, ResolverStatusObservation):
-                resolver_obs.append(obs)
+                resolver_obs.append((obs, is_stale))
             elif isinstance(obs, ProxyRouteObservation):
-                route_obs.append(obs)
+                route_obs.append((obs, is_stale))
 
-    # 1. Local host interfaces first (unifies all physical NICs on this machine)
-    for obs in iface_obs:
+    # 1. Local & remote host interfaces first
+    for obs, is_stale in iface_obs:
         if obs.is_virtual or is_virtual_interface(obs.name):
             continue
+        mac = normalize_mac(obs.mac)
         if obs.is_local_host:
             if local_acc is None:
                 local_acc = _new_acc(f"local:{obs.host_name or 'localhost'}", obs.observed_at)
                 local_acc.is_local_host = True
             acc = local_acc
         else:
-            mac = normalize_mac(obs.mac)
             acc = by_mac.get(mac) if mac else None
             if acc is None:
                 acc = _new_acc(f"iface:{mac or obs.host_name or obs.name}", obs.observed_at)
@@ -1236,13 +1489,16 @@ def resolve_identities(
                 obs.source_id,
                 obs.observed_at,
                 f"local interface {obs.name}",
+                stale=is_stale,
             )
-        mac = normalize_mac(obs.mac)
         valid_addrs: list[str] = []
         for addr_entry in obs.addresses:
             nip = normalize_ip(addr_entry.get("ip"))
             if nip is None or not nip.is_lan_eligible:
                 continue
+            acc = _resolve_claim_accumulator(
+                nip, mac, owner=acc, source_id=obs.source_id, observed_at=obs.observed_at
+            )
             acc.add_address(
                 nip,
                 source_id=obs.source_id,
@@ -1252,7 +1508,6 @@ def resolve_identities(
                 temporary=bool(addr_entry.get("temporary")),
                 iface_key=mac or obs.name,
             )
-            by_ip[nip.ip] = acc
             valid_addrs.append(nip.ip)
         if mac:
             acc.add_mac(
@@ -1294,7 +1549,7 @@ def resolve_identities(
             }
 
     # 2. L2/L3 neighbors
-    for obs in neigh_obs:
+    for obs, is_stale in neigh_obs:
         if is_virtual_interface(obs.interface):
             continue
         nip = normalize_ip(obs.ip)
@@ -1305,12 +1560,8 @@ def resolve_identities(
         state_set = set(states)
         is_unresolved_only = (not mac) and bool(state_set <= {"FAILED", "INCOMPLETE"} or not state_set)
 
-        existing_by_ip = by_ip.get(nip.ip)
-        existing_by_mac = by_mac.get(mac) if mac else None
-
         if is_unresolved_only:
-            # Attach passive FAILED/INCOMPLETE evidence only to an existing host;
-            # never fabricate a ghost host for a failed probe on an empty IP.
+            existing_by_ip = by_ip.get(nip.ip)
             if existing_by_ip is not None:
                 sig = "neighbor_failed_once" if "FAILED" in state_set else "neighbor_incomplete"
                 existing_by_ip.add_evidence(
@@ -1319,42 +1570,13 @@ def resolve_identities(
                     obs.source_id,
                     obs.observed_at,
                     f"neighbor {','.join(states) or 'INCOMPLETE'} on {obs.interface}",
+                    stale=is_stale,
                 )
             continue
 
-        # Detect concurrent IP conflict across two distinct MACs
-        if (
-            mac
-            and existing_by_ip is not None
-            and existing_by_ip.macs
-            and mac not in existing_by_ip.macs
-            and existing_by_mac is not existing_by_ip
-        ):
-            # Do NOT merge two different MACs claiming the same IP!
-            conflict_ips.add(nip.ip)
-            other_macs = sorted(existing_by_ip.macs.keys())
-            conflicts.append(
-                {
-                    "kind": "ip_conflict",
-                    "ip": nip.ip,
-                    "macs": sorted({mac, *other_macs}),
-                    "sourceId": obs.source_id,
-                    "observedAt": obs.observed_at,
-                    "provenance": "derived",
-                }
-            )
-            acc = existing_by_mac or _new_acc(f"mac:{mac}", obs.observed_at)
-        elif existing_by_mac is not None and existing_by_ip is not None and existing_by_mac is not existing_by_ip:
-            # Same MAC already known; if IP holder had no conflicting MAC, unify!
-            if not existing_by_ip.macs:
-                acc = _merge_acc(existing_by_mac, existing_by_ip)
-            else:
-                acc = existing_by_mac
-        else:
-            acc = existing_by_mac or existing_by_ip or _new_acc(
-                f"mac:{mac}" if mac else f"ip:{nip.ip}", obs.observed_at
-            )
-
+        acc = _resolve_claim_accumulator(nip, mac, source_id=obs.source_id, observed_at=obs.observed_at)
+        if acc is None:
+            continue
         acc.touch(obs.observed_at, obs.source_id, obs.provenance)
         if obs.is_gateway:
             acc.is_gateway = True
@@ -1365,8 +1587,6 @@ def resolve_identities(
             provenance=obs.provenance,
             iface_key=mac,
         )
-        if nip.ip not in conflict_ips:
-            by_ip[nip.ip] = acc
         if mac:
             acc.add_mac(
                 mac,
@@ -1375,17 +1595,15 @@ def resolve_identities(
                 provenance=obs.provenance,
                 ip=nip.ip,
             )
-            by_mac[mac] = acc
         if obs.hostname:
             fqdn = normalize_fqdn(obs.hostname)
             if fqdn and not is_junk_or_placeholder_name(fqdn):
                 if fqdn not in acc.local_dns_names:
                     acc.local_dns_names.append(fqdn)
                 acc.add_alias(fqdn, "ptr", obs.source_id, demoted=False)
-            elif obs.hostname:
+            else:
                 acc.add_alias(obs.hostname, "ptr", obs.source_id, demoted=True)
 
-        # Weighted presence evidence from neighbor state array
         if "REACHABLE" in state_set:
             acc.add_evidence(
                 "neighbor_reachable",
@@ -1393,6 +1611,7 @@ def resolve_identities(
                 obs.source_id,
                 obs.observed_at,
                 f"neighbor REACHABLE on {obs.interface}",
+                stale=is_stale,
             )
         elif state_set & {"STALE", "DELAY", "PROBE"}:
             sig = "neighbor_stale" if "STALE" in state_set else (
@@ -1404,6 +1623,7 @@ def resolve_identities(
                 obs.source_id,
                 obs.observed_at,
                 f"neighbor {','.join(states)} on {obs.interface}",
+                stale=is_stale,
             )
         elif state_set & {"PERMANENT", "NOARP"}:
             acc.add_evidence(
@@ -1412,6 +1632,7 @@ def resolve_identities(
                 obs.source_id,
                 obs.observed_at,
                 f"neighbor {','.join(states)} on {obs.interface}",
+                stale=is_stale,
             )
         elif "FAILED" in state_set:
             acc.add_evidence(
@@ -1420,10 +1641,15 @@ def resolve_identities(
                 obs.source_id,
                 obs.observed_at,
                 f"neighbor FAILED on {obs.interface}",
+                stale=is_stale,
             )
 
-    # 3. Controller / network client observations (e.g. UniFi, Pi-hole network devices, Tailscale)
-    for obs in client_obs:
+    def _recent(timestamp: str) -> bool:
+        instant = _parse_iso_utc(timestamp)
+        return bool(instant and now_dt and 0 <= (now_dt - instant).total_seconds() <= 300)
+
+    # 3. Controller / network client observations
+    for obs, is_stale in client_obs:
         nip = normalize_ip(obs.ip) if obs.ip else None
         if nip is not None and not nip.is_lan_eligible:
             nip = None
@@ -1431,17 +1657,9 @@ def resolve_identities(
         if nip is None and mac is None:
             continue
 
-        existing_by_mac = by_mac.get(mac) if mac else None
-        existing_by_ip = by_ip.get(nip.ip) if nip else None
-        if existing_by_mac is not None:
-            acc = existing_by_mac
-            if existing_by_ip is not None and existing_by_ip is not acc and not existing_by_ip.macs:
-                acc = _merge_acc(acc, existing_by_ip)
-        elif existing_by_ip is not None and (not mac or not existing_by_ip.macs or mac in existing_by_ip.macs):
-            acc = existing_by_ip
-        else:
-            acc = _new_acc(f"mac:{mac}" if mac else f"ip:{nip.ip}", obs.observed_at)
-
+        acc = _resolve_claim_accumulator(nip, mac, source_id=obs.source_id, observed_at=obs.observed_at)
+        if acc is None:
+            continue
         acc.touch(obs.observed_at, obs.source_id, obs.provenance)
         if obs.is_gateway:
             acc.is_gateway = True
@@ -1449,6 +1667,17 @@ def resolve_identities(
             acc.device_kinds.add(sanitize_plain_text(obs.device_kind))
         if obs.vendor and not (mac and is_randomized_mac(mac)):
             acc.explicit_vendor = sanitize_plain_text(obs.vendor)
+        if obs.client_id:
+            cid = sanitize_plain_text(obs.client_id)
+            if cid:
+                acc.provider_identities[(obs.source_id, cid)] = {
+                    "sourceId": obs.source_id,
+                    "clientId": cid,
+                    "scope": sanitize_plain_text(obs.scope) or "lan",
+                }
+        if obs.uplink_id:
+            acc.uplink_ref = sanitize_plain_text(obs.uplink_id)
+            acc.uplink_source = obs.source_id
         if nip is not None:
             acc.add_address(
                 nip,
@@ -1457,8 +1686,6 @@ def resolve_identities(
                 provenance=obs.provenance,
                 iface_key=mac,
             )
-            if nip.ip not in conflict_ips:
-                by_ip[nip.ip] = acc
         if mac:
             acc.add_mac(
                 mac,
@@ -1467,7 +1694,6 @@ def resolve_identities(
                 provenance=obs.provenance,
                 ip=nip.ip if nip else None,
             )
-            by_mac[mac] = acc
         for cand_name, akind in ((obs.name, "client_name"), (obs.hostname, "hostname")):
             if not cand_name:
                 continue
@@ -1478,37 +1704,38 @@ def resolve_identities(
                 acc.add_alias(clean, akind, obs.source_id, demoted=False)
             elif clean:
                 acc.add_alias(clean, akind, obs.source_id, demoted=True)
-        if obs.connected is True:
+        if obs.connected is True and (not obs.last_seen or _recent(obs.last_seen)):
             acc.add_evidence(
                 "unifi_connected",
                 "strong",
                 obs.source_id,
                 obs.observed_at,
                 "controller reports client connected",
+                stale=is_stale,
             )
-        elif obs.last_query:
+        elif obs.last_query and _recent(obs.last_query):
             acc.add_evidence(
                 "recent_query",
                 "medium",
                 obs.source_id,
                 obs.observed_at,
                 f"recent DNS query ({obs.last_query})",
+                stale=is_stale,
             )
 
-    # 4. DHCP leases
-    for obs in lease_obs:
+        elif obs.last_seen and _recent(obs.last_seen):
+            acc.add_evidence("recent_client", "medium", obs.source_id, obs.last_seen,
+                             "controller recently saw client", stale=is_stale)
+
+    # 4. DHCP leases (centralized IP conflict + expiration awareness)
+    for obs, is_stale in lease_obs:
         nip = normalize_ip(obs.ip)
         if nip is None or not nip.is_lan_eligible:
             continue
         mac = normalize_mac(obs.mac) if obs.mac else None
-        existing_by_mac = by_mac.get(mac) if mac else None
-        existing_by_ip = by_ip.get(nip.ip)
-        if existing_by_mac is not None:
-            acc = existing_by_mac
-        elif existing_by_ip is not None and (not mac or not existing_by_ip.macs or mac in existing_by_ip.macs):
-            acc = existing_by_ip
-        else:
-            acc = _new_acc(f"mac:{mac}" if mac else f"ip:{nip.ip}", obs.observed_at)
+        acc = _resolve_claim_accumulator(nip, mac, source_id=obs.source_id, observed_at=obs.observed_at)
+        if acc is None:
+            continue
         acc.touch(obs.observed_at, obs.source_id, obs.provenance)
         acc.add_address(
             nip,
@@ -1517,8 +1744,6 @@ def resolve_identities(
             provenance=obs.provenance,
             iface_key=mac,
         )
-        if nip.ip not in conflict_ips:
-            by_ip[nip.ip] = acc
         if mac:
             acc.add_mac(
                 mac,
@@ -1527,7 +1752,6 @@ def resolve_identities(
                 provenance=obs.provenance,
                 ip=nip.ip,
             )
-            by_mac[mac] = acc
         if obs.hostname:
             clean = sanitize_plain_text(obs.hostname)
             if clean and not is_junk_or_placeholder_name(clean):
@@ -1536,55 +1760,46 @@ def resolve_identities(
                 acc.add_alias(clean, "dhcp_hostname", obs.source_id, demoted=False)
             elif clean:
                 acc.add_alias(clean, "dhcp_hostname", obs.source_id, demoted=True)
-        if not obs.is_static:
-            acc.add_evidence(
-                "dhcp_active_lease",
-                "medium",
-                obs.source_id,
-                obs.observed_at,
-                f"active DHCP lease ({obs.source_id})",
-            )
-        else:
+        if obs.is_static:
             acc.add_evidence(
                 "static_lease_only",
                 "weak",
                 obs.source_id,
                 obs.observed_at,
                 f"static DHCP reservation ({obs.source_id})",
+                stale=is_stale,
             )
-
-    # 5. mDNS / DNS-SD observations (demote 32-hex UUIDs, extract friendly names & MACs)
-    for obs in mdns_obs:
-        if is_virtual_interface(obs.interface):
-            continue
-        valid_nips = [
-            nip
-            for raw_addr in obs.addresses
-            if (nip := normalize_ip(raw_addr)) is not None and nip.is_lan_eligible
-        ]
-        if not valid_nips:
-            continue
-        mac = extract_mac_from_mdns(obs)
-
-        # Find matching host by MAC or any address on this observation
-        acc: _HostAccumulator | None = by_mac.get(mac) if mac else None
-        if acc is None:
-            for nip in valid_nips:
-                hit = by_ip.get(nip.ip)
-                if hit is not None:
-                    # Only attach if MAC doesn't conflict with an existing distinct MAC
-                    if mac and hit.macs and mac not in hit.macs:
-                        continue
-                    acc = hit
-                    break
-        if acc is None:
-            acc = _new_acc(
-                f"mac:{mac}" if mac else f"ip:{valid_nips[0].ip}",
+        elif _is_expired(obs.expires_at, now_dt):
+            acc.add_evidence(
+                "dhcp_expired",
+                "weak",
+                obs.source_id,
                 obs.observed_at,
+                f"expired DHCP lease ({obs.expires_at})",
+                stale=is_stale,
+            )
+        else:
+            acc.add_evidence(
+                "dhcp_active_lease",
+                "medium",
+                obs.source_id,
+                obs.observed_at,
+                f"active DHCP lease ({obs.source_id})",
+                stale=is_stale,
             )
 
+    # 5. mDNS / DNS-SD observations:
+    # Partition grouped addresses by established address ownership BEFORE attaching
+    # so randomized-MAC or distinct hosts sharing a generic mDNS ad stay isolated!
+    def _attach_mdns_to_acc(
+        acc: _HostAccumulator,
+        obs: MdnsObservation,
+        nips: list[NormalizedIP],
+        mac: str | None,
+        is_stale: bool,
+    ) -> None:
         acc.touch(obs.observed_at, obs.source_id, obs.provenance)
-        for nip in valid_nips:
+        for nip in nips:
             acc.add_address(
                 nip,
                 source_id=obs.source_id,
@@ -1592,8 +1807,6 @@ def resolve_identities(
                 provenance=obs.provenance,
                 iface_key=mac,
             )
-            if nip.ip not in conflict_ips:
-                by_ip[nip.ip] = acc
         if mac:
             acc.add_mac(
                 mac,
@@ -1601,12 +1814,11 @@ def resolve_identities(
                 observed_at=obs.observed_at,
                 provenance=obs.provenance,
             )
-            for nip in valid_nips:
+            for nip in nips:
                 if nip.ip not in acc.macs[mac]["addresses"]:
                     acc.macs[mac]["addresses"].append(nip.ip)
             by_mac[mac] = acc
 
-        # Host target (.local) — demote HA 32-hex UUIDs & hex/serial blobs to technical aliases
         if obs.host_target:
             norm_target = normalize_fqdn(obs.host_target)
             if norm_target:
@@ -1621,7 +1833,6 @@ def resolve_identities(
                     if short and not _is_generic_hostname(short) and short not in acc.verified_hostnames:
                         acc.verified_hostnames.append(short)
 
-        # Friendly name from service instance / TXT
         friendly, rank = extract_mdns_friendly_name(obs)
         if friendly:
             acc.mdns_friendly.append((friendly, rank))
@@ -1629,12 +1840,12 @@ def resolve_identities(
         elif obs.instance_name:
             acc.add_alias(obs.instance_name, "mdns_instance", obs.source_id, demoted=True)
 
-        # Record service metadata (skip pure noise pairing services from service list)
         stype = obs.service_type.lower()
         if stype not in _NOISE_MDNS_SERVICES:
-            skey = (stype, friendly or sanitize_plain_text(obs.instance_name), obs.port)
+            svc_name = clean_service_display_name(friendly or obs.instance_name, stype)
+            skey = (stype, svc_name, obs.port)
             acc.services[skey] = {
-                "name": friendly or sanitize_plain_text(obs.instance_name),
+                "name": svc_name,
                 "serviceType": stype,
                 "port": obs.port,
                 "ingress": "mdns",
@@ -1649,21 +1860,74 @@ def resolve_identities(
             obs.source_id,
             obs.observed_at,
             f"mDNS {obs.service_type} resolved",
+            stale=is_stale,
         )
 
+    # Establish explicit MAC claims before processing grouped, address-only ads.
+    for obs, is_stale in sorted(mdns_obs, key=lambda pair: not extract_mac_from_mdns(pair[0])):
+        if is_virtual_interface(obs.interface):
+            continue
+        mac = extract_mac_from_mdns(obs)
+        buckets: dict[_HostAccumulator, list[NormalizedIP]] = {}
+        unknown = []
+        for raw in obs.addresses:
+            nip = normalize_ip(raw)
+            if not nip or not nip.is_lan_eligible or (not mac and nip.ip in conflict_ips):
+                continue
+            if not mac and nip.ip not in by_ip:
+                unknown.append(nip)
+                continue
+            acc = _resolve_claim_accumulator(
+                nip, mac, source_id=obs.source_id, observed_at=obs.observed_at
+            )
+            if acc:
+                buckets.setdefault(acc, []).append(nip)
+
+        # One IPv4 and one IPv6 can describe a single dual-stack host. With
+        # multiple possible owners never attach extra addresses by list order.
+        for nip in unknown:
+            owner = None
+            if len(buckets) == 1:
+                candidate, held = next(iter(buckets.items()))
+                if all(n.family != nip.family for n in held):
+                    owner = candidate
+            acc = _resolve_claim_accumulator(
+                nip, None, owner=owner, source_id=obs.source_id, observed_at=obs.observed_at
+            )
+            if acc:
+                buckets.setdefault(acc, []).append(nip)
+        for acc, nips in buckets.items():
+            _attach_mdns_to_acc(acc, obs, nips, mac, is_stale)
+
     # 6. Multi-homed conservative consolidation:
-    # Unify two non-randomized hosts ONLY when they share a corroborated
-    # non-generic verified hostname (e.g. Raspberry Pi 'aka' with eth0+wlan0
-    # both advertising _workstation._tcp for aka.local with same vendor OUI).
-    # NEVER merge randomized MACs here!
-    workstation_by_name: dict[str, _HostAccumulator] = {}
+    # Unify two non-randomized hosts ONLY with strong corroboration:
+    #   (a) shared explicit controller (sourceId, clientId), OR
+    #   (b) shared non-generic workstation/SSH mDNS hostname AND exact same
+    #       3-octet OUI prefix AND adjacent NIC MAC distance <= 16 (e.g.
+    #       Raspberry Pi eth0+wlan0 or dual-port NIC).
+    # NEVER merge purely on vendor string + hostname, and NEVER merge randomized MACs!
+    by_controller_cid: dict[tuple[str, str], _HostAccumulator] = {}
+    for acc in list(accumulators):
+        if acc not in accumulators:
+            continue
+        if any(m["randomizedMac"] for m in acc.macs.values()):
+            continue
+        for ckey in list(acc.provider_identities.keys()):
+            other = by_controller_cid.get(ckey)
+            if other is None:
+                by_controller_cid[ckey] = acc
+            elif other is not acc and not (acc.addresses.keys() & other.addresses.keys()):
+                _merge_acc(other, acc)
+                break
+
+    workstation_groups: dict[str, list[_HostAccumulator]] = {}
     for acc in list(accumulators):
         if acc not in accumulators:
             continue
         if not acc.macs or any(m["randomizedMac"] for m in acc.macs.values()):
             continue
         ws_names = [
-            short_dns_label(alias["value"])
+            alias["value"]
             for alias in acc.aliases.values()
             if alias["kind"] == "mdns_host" and not alias["demoted"]
         ]
@@ -1674,56 +1938,48 @@ def resolve_identities(
         if not has_ws_svc or not ws_names:
             continue
         anchor_name = ws_names[0]
-        if _is_generic_hostname(anchor_name):
+        if _is_generic_hostname(short_dns_label(anchor_name)):
             continue
-        other = workstation_by_name.get(anchor_name)
-        if other is None:
-            workstation_by_name[anchor_name] = acc
-            continue
-        # Corroborate: same vendor OUI (e.g. Raspberry Pi eth0+wlan0)
-        v_a = {m["vendor"] for m in acc.macs.values() if m["vendor"]}
-        v_b = {m["vendor"] for m in other.macs.values() if m["vendor"]}
-        if v_a and v_b and (v_a & v_b):
-            _merge_acc(other, acc)
+        existing_group = workstation_groups.setdefault(anchor_name, [])
+        merged_into: _HostAccumulator | None = None
+        for other in existing_group:
+            if other not in accumulators or other is acc:
+                continue
+            if acc.addresses.keys() & other.addresses.keys():
+                continue
+            if any(
+                _are_adjacent_same_oui_macs(ma, mb)
+                for ma in acc.macs
+                for mb in other.macs
+            ):
+                _merge_acc(other, acc)
+                merged_into = other
+                break
+        if merged_into is None:
+            existing_group.append(acc)
 
-    # 7. Attach local DNS A/AAAA/PTR names and resolver/proxy-edge badges
+    # 7. Attach local DNS A/AAAA names and resolver/proxy-edge badges
     resolver_ips: set[str] = set()
-    resolver_names: set[str] = set()
-    for robs in resolver_obs:
+    for robs, _is_stale in resolver_obs:
         nip = normalize_ip(robs.address)
         if nip and nip.is_lan_eligible:
             resolver_ips.add(nip.ip)
-        if robs.name:
-            rshort = short_dns_label(robs.name)
-            if rshort and not _is_generic_hostname(rshort):
-                resolver_names.add(rshort)
 
     proxy_edge_ips: set[str] = set()
-    for pobs in route_obs:
+    for pobs, _is_stale in route_obs:
         if pobs.proxy_host_ip:
             nip = normalize_ip(pobs.proxy_host_ip)
             if nip and nip.is_lan_eligible:
                 proxy_edge_ips.add(nip.ip)
 
     for ip in resolver_ips:
-        if ip in by_ip:
+        if ip in by_ip and ip not in conflict_ips:
             by_ip[ip].is_resolver = True
-    if resolver_names:
-        for acc in accumulators:
-            if acc.is_resolver:
-                continue
-            cand_names = {
-                short_dns_label(n)
-                for n in (*acc.verified_hostnames, *acc.local_dns_names)
-                if n
-            }
-            if cand_names & resolver_names:
-                acc.is_resolver = True
     for ip in proxy_edge_ips:
-        if ip in by_ip:
+        if ip in by_ip and ip not in conflict_ips:
             by_ip[ip].is_proxy_edge = True
 
-    for dobs in dns_obs:
+    for dobs, _is_stale in dns_obs:
         if not dobs.enabled:
             continue
         rtype = dobs.record_type.upper()
@@ -1732,18 +1988,20 @@ def resolve_identities(
             continue
         if rtype in ("A", "AAAA"):
             nip = normalize_ip(dobs.value)
-            if nip and nip.ip in by_ip:
+            if nip and nip.ip not in conflict_ips and nip.ip in by_ip:
                 acc = by_ip[nip.ip]
                 if not is_junk_or_placeholder_name(owner):
                     if owner not in acc.local_dns_names:
                         acc.local_dns_names.append(owner)
                     acc.add_alias(owner, "dns_record", dobs.source_id, demoted=False)
 
-    # 8. Attach supplemental evidence (e.g., on-demand ping/TCP probe results)
+    # 8. Attach supplemental evidence (only for unambiguous IP/MAC keys)
     if extra_evidence:
         for key, ev_list in extra_evidence.items():
             clean_key = str(key).strip().lower()
-            target_acc = by_ip.get(clean_key) or by_mac.get(clean_key)
+            target_acc = (
+                by_ip.get(clean_key) if clean_key not in conflict_ips else None
+            ) or by_mac.get(clean_key)
             if target_acc is None:
                 continue
             for ev in ev_list:
@@ -1753,6 +2011,7 @@ def resolve_identities(
                     str(ev.get("sourceId") or "local:probe"),
                     str(ev.get("observedAt") or now),
                     str(ev.get("detail") or ""),
+                    stale=bool(ev.get("stale")),
                 )
 
     # 9. Finalize canonical Host, Interface, and Address lists
@@ -1761,9 +2020,16 @@ def resolve_identities(
     addresses: list[dict[str, Any]] = []
     host_by_ip: dict[str, str] = {}
     host_by_mac: dict[str, str] = {}
-    host_by_name: dict[str, str] = {}
+    host_ids_by_fqdn: dict[str, set[str]] = {}
+    host_ids_by_short: dict[str, set[str]] = {}
+    host_by_client_id: dict[tuple[str, str], str] = {}
     local_host_id: str | None = None
     gateway_host_id: str | None = None
+    host_ids_by_conflict_ip: dict[str, list[str]] = {}
+    addr_ids_by_conflict_ip: dict[str, list[str]] = {}
+    natural_ids = {_stable_id("host", _compute_identity_anchor(a, _pick_primary_ip(a.addresses)))
+                   for a in accumulators}
+    assigned_ids: set[str] = set()
 
     for acc in accumulators:
         primary_ip = _pick_primary_ip(acc.addresses)
@@ -1771,16 +2037,18 @@ def resolve_identities(
         if not primary_ip and not primary_mac and not acc.is_local_host:
             continue
 
-        # Deterministic canonical host ID
-        if acc.is_local_host:
-            host_anchor = f"local:{acc.verified_hostnames[0].lower() if acc.verified_hostnames else 'self'}"
-        elif primary_mac and not is_randomized_mac(primary_mac):
-            host_anchor = f"mac:{primary_mac}"
-        elif primary_mac:
-            host_anchor = f"rmac:{primary_mac}"
-        else:
-            host_anchor = f"ip:{primary_ip}"
-        host_id = _stable_id("host", host_anchor)
+        # State-independent canonical anchor & deterministic host ID
+        host_anchor = _compute_identity_anchor(acc, primary_ip)
+        reconciled_id = anchor_map.get(host_anchor.lower())
+        if not reconciled_id:
+            for mac in sorted(acc.macs):
+                if f"mac:{mac}" in anchor_map:
+                    reconciled_id = anchor_map[f"mac:{mac}"]
+                    break
+        host_id = reconciled_id or _stable_id("host", host_anchor)
+        if host_id in assigned_ids or host_id in natural_ids:
+            host_id = _stable_id("host", host_anchor)
+        assigned_ids.add(host_id)
 
         all_macs = list(acc.macs.values())
         randomized = bool(all_macs) and all(m["randomizedMac"] for m in all_macs)
@@ -1788,7 +2056,6 @@ def resolve_identities(
         if not randomized:
             vendor = next((m["vendor"] for m in all_macs if m["vendor"]), None) or acc.explicit_vendor
 
-        # Resolve user alias override (host_id > any mac > any ip)
         user_alias = aliases_map.get(host_id.lower())
         if not user_alias:
             for mac in sorted(acc.macs):
@@ -1797,7 +2064,7 @@ def resolve_identities(
                     break
         if not user_alias:
             for ip in sorted(acc.addresses):
-                if f"ip:{ip}" in aliases_map:
+                if ip not in conflict_ips and f"ip:{ip}" in aliases_map:
                     user_alias = aliases_map[f"ip:{ip}"]
                     break
 
@@ -1812,12 +2079,18 @@ def resolve_identities(
             primary_mac=primary_mac,
         )
 
-        presence = evaluate_presence(acc.evidence)
+        raw_presence = evaluate_presence(acc.evidence)
+        presence = raw_presence
+        state = {"absentStreak": 0}
+        if previous_presence and host_id in previous_presence:
+            presence, state = apply_presence_hysteresis(raw_presence, previous_presence[host_id])
+
         role = _infer_role(acc, randomized, vendor)
 
-        # Build canonical Interface objects for this host
+        # Build canonical Interface objects for this host (carrying explicit addressIds)
         iface_ids: list[str] = []
         iface_id_by_key: dict[str, str] = {}
+        iface_objs_by_id: dict[str, dict[str, Any]] = {}
         for mac in sorted(acc.macs):
             minfo = acc.macs[mac]
             iid = f"if:{mac}"
@@ -1825,68 +2098,73 @@ def resolve_identities(
             iface_id_by_key[mac] = iid
             if minfo.get("name"):
                 iface_id_by_key[str(minfo["name"])] = iid
-            interfaces.append(
-                {
-                    "id": iid,
-                    "hostId": host_id,
-                    "name": minfo["name"],
-                    "mac": mac,
-                    "randomizedMac": bool(minfo["randomizedMac"]),
-                    "vendor": None if minfo["randomizedMac"] else minfo["vendor"],
-                    "operstate": minfo["operstate"],
-                    "isVirtual": False,
-                    "isWireless": minfo["isWireless"],
-                    "linkSpeedMbit": minfo["linkSpeedMbit"],
-                    "rxBytes": minfo["rxBytes"],
-                    "txBytes": minfo["txBytes"],
-                    "rxBytesPerSec": minfo["rxBytesPerSec"],
-                    "txBytesPerSec": minfo["txBytesPerSec"],
-                    "addresses": sorted(set(minfo["addresses"])),
-                    "sourceId": minfo["sourceId"],
-                    "observedAt": minfo["observedAt"],
-                    "provenance": minfo["provenance"],
-                }
-            )
+            iface_obj = {
+                "id": iid,
+                "hostId": host_id,
+                "name": minfo["name"],
+                "mac": mac,
+                "randomizedMac": bool(minfo["randomizedMac"]),
+                "vendor": None if minfo["randomizedMac"] else minfo["vendor"],
+                "operstate": minfo["operstate"],
+                "isVirtual": False,
+                "isWireless": minfo["isWireless"],
+                "linkSpeedMbit": minfo["linkSpeedMbit"],
+                "rxBytes": minfo["rxBytes"],
+                "txBytes": minfo["txBytes"],
+                "rxBytesPerSec": minfo["rxBytesPerSec"],
+                "txBytesPerSec": minfo["txBytesPerSec"],
+                "addresses": sorted(set(minfo["addresses"])),
+                "addressIds": [],
+                "sourceId": minfo["sourceId"],
+                "observedAt": minfo["observedAt"],
+                "provenance": minfo["provenance"],
+            }
+            interfaces.append(iface_obj)
+            iface_objs_by_id[iid] = iface_obj
             host_by_mac[mac] = host_id
 
         for ifname, info in sorted(acc.local_ifaces.items()):
             iid = f"if:{host_id}:{ifname}"
             iface_ids.append(iid)
             iface_id_by_key[ifname] = iid
-            interfaces.append(
-                {
-                    "id": iid,
-                    "hostId": host_id,
-                    "name": ifname,
-                    "mac": None,
-                    "randomizedMac": False,
-                    "vendor": None,
-                    "operstate": info["operstate"],
-                    "isVirtual": False,
-                    "isWireless": info["isWireless"],
-                    "linkSpeedMbit": info["linkSpeedMbit"],
-                    "rxBytes": info["rxBytes"],
-                    "txBytes": info["txBytes"],
-                    "rxBytesPerSec": info["rxBytesPerSec"],
-                    "txBytesPerSec": info["txBytesPerSec"],
-                    "addresses": sorted(set(info["addresses"])),
-                    "sourceId": info["sourceId"],
-                    "observedAt": info["observedAt"],
-                    "provenance": info["provenance"],
-                }
-            )
+            iface_obj = {
+                "id": iid,
+                "hostId": host_id,
+                "name": ifname,
+                "mac": None,
+                "randomizedMac": False,
+                "vendor": None,
+                "operstate": info["operstate"],
+                "isVirtual": False,
+                "isWireless": info["isWireless"],
+                "linkSpeedMbit": info["linkSpeedMbit"],
+                "rxBytes": info["rxBytes"],
+                "txBytes": info["txBytes"],
+                "rxBytesPerSec": info["rxBytesPerSec"],
+                "txBytesPerSec": info["txBytesPerSec"],
+                "addresses": sorted(set(info["addresses"])),
+                "addressIds": [],
+                "sourceId": info["sourceId"],
+                "observedAt": info["observedAt"],
+                "provenance": info["provenance"],
+            }
+            interfaces.append(iface_obj)
+            iface_objs_by_id[iid] = iface_obj
 
-        # Build canonical Address objects for this host
+        # Build canonical Address objects (guaranteed unique IDs even under conflicts)
         addr_ids: list[str] = []
         for ip in sorted(acc.addresses):
             ainfo = acc.addresses[ip]
             aid = f"addr:{host_id}:{ip}" if ip in conflict_ips else f"addr:{ip}"
             addr_ids.append(aid)
+            linked_iface_id = iface_id_by_key.get(str(ainfo.get("ifaceKey") or ""))
+            if linked_iface_id and linked_iface_id in iface_objs_by_id:
+                iface_objs_by_id[linked_iface_id]["addressIds"].append(aid)
             addresses.append(
                 {
                     "id": aid,
                     "hostId": host_id,
-                    "interfaceId": iface_id_by_key.get(str(ainfo.get("ifaceKey") or "")),
+                    "interfaceId": linked_iface_id,
                     "ip": ip,
                     "family": ainfo["family"],
                     "prefixLen": ainfo["prefixLen"],
@@ -1897,7 +2175,10 @@ def resolve_identities(
                     "provenance": ainfo["provenance"],
                 }
             )
-            if ip not in conflict_ips:
+            if ip in conflict_ips:
+                host_ids_by_conflict_ip.setdefault(ip, []).append(host_id)
+                addr_ids_by_conflict_ip.setdefault(ip, []).append(aid)
+            else:
                 host_by_ip[ip] = host_id
 
         badges: list[str] = []
@@ -1930,12 +2211,25 @@ def resolve_identities(
                 ),
             }
         )
+        # Populate exact-FQDN and single-label multimaps ONLY from real DNS / verified hostnames
+        # (NEVER from display aliases alone, and NEVER mapping api.example.org -> api.lan!)
         for name in dns_names:
-            host_by_name[name.lower()] = host_id
-            short = short_dns_label(name)
-            if short and short not in host_by_name:
-                host_by_name[short] = host_id
-        host_by_name.setdefault(display_name.lower(), host_id)
+            fqdn = normalize_fqdn(name)
+            if fqdn:
+                host_ids_by_fqdn.setdefault(fqdn, set()).add(host_id)
+                short = short_dns_label(fqdn)
+                if short and not _is_generic_hostname(short):
+                    host_ids_by_short.setdefault(short, set()).add(host_id)
+        for alias in acc.aliases.values():
+            if alias["demoted"] or alias["kind"] not in ("hostname", "dhcp_hostname"):
+                continue
+            fqdn = normalize_fqdn(alias["value"])
+            if fqdn:
+                host_ids_by_fqdn.setdefault(fqdn, set()).add(host_id)
+                host_ids_by_short.setdefault(short_dns_label(fqdn), set()).add(host_id)
+
+        for (_src, cid), _pinfo in acc.provider_identities.items():
+            host_by_client_id[(_src, cid)] = host_id
 
         provenance = (
             "observed"
@@ -1946,6 +2240,7 @@ def resolve_identities(
         hosts.append(
             {
                 "id": host_id,
+                "identityAnchor": host_anchor,
                 "displayName": display_name,
                 "displayNameSource": name_source,
                 "aliases": sorted(
@@ -1956,6 +2251,7 @@ def resolve_identities(
                 "isLocalHost": acc.is_local_host,
                 "isGateway": acc.is_gateway,
                 "presence": presence,
+                "absentStreak": state["absentStreak"],
                 "presenceEvidence": acc.evidence,
                 "primaryIp": primary_ip,
                 "primaryMac": primary_mac,
@@ -1968,6 +2264,13 @@ def resolve_identities(
                     acc.services.values(),
                     key=lambda s: (str(s.get("name") or "").lower(), str(s.get("serviceType") or "")),
                 ),
+                "providerIdentities": sorted(
+                    acc.provider_identities.values(),
+                    key=lambda p: (p["sourceId"], p["clientId"]),
+                ),
+                "uplinkRef": acc.uplink_ref,
+                "uplinkSourceId": acc.uplink_source,
+                "uplinkHostId": None,
                 "badges": badges,
                 "mergeSuggestions": [],
                 "firstSeen": acc.first_seen,
@@ -1977,11 +2280,33 @@ def resolve_identities(
             }
         )
 
-    # 10. Conservative merge suggestions for randomized-MAC hosts:
-    # NEVER merge or suggest merging two concurrently online randomized MACs!
+    # Resolve observed controller uplinkRef -> uplinkHostId
+    for host in hosts:
+        uref = host.get("uplinkRef")
+        if not uref:
+            continue
+        target = host_by_client_id.get((host["uplinkSourceId"], uref)) or host_by_mac.get(normalize_mac(uref) or "") or host_by_ip.get(uref)
+        if target and target != host["id"]:
+            host["uplinkHostId"] = target
+
+    # Finalize deduplicated conflict entries with actual canonical hostIds & addressIds
+    conflicts: list[dict[str, Any]] = []
+    for ip in sorted(conflict_records):
+        rec = dict(conflict_records[ip])
+        rec["hostIds"] = sorted(set(host_ids_by_conflict_ip.get(ip, ())))
+        rec["addressIds"] = sorted(set(addr_ids_by_conflict_ip.get(ip, ())))
+        conflicts.append(rec)
+
+    # Build unambiguous exact-FQDN lookup map for callers needing 1:1 lookup
+    host_by_name: dict[str, str] = {
+        fqdn: next(iter(hids))
+        for fqdn, hids in host_ids_by_fqdn.items()
+        if len(hids) == 1
+    }
+
+    # 10. Conservative merge suggestions for randomized-MAC hosts
     _attach_conservative_merge_suggestions(hosts)
 
-    # Deterministic display ordering: gateway -> infra -> server -> workstation -> personal -> iot
     role_order = {"infra": 0, "server": 1, "workstation": 2, "personal": 3, "iot": 4}
     hosts.sort(
         key=lambda h: (
@@ -2001,18 +2326,37 @@ def resolve_identities(
         host_by_ip=host_by_ip,
         host_by_mac=host_by_mac,
         host_by_name=host_by_name,
+        host_ids_by_fqdn=host_ids_by_fqdn,
+        host_ids_by_short=host_ids_by_short,
+        host_by_client_id=host_by_client_id,
         local_host_id=local_host_id,
         gateway_host_id=gateway_host_id,
         conflicts=conflicts,
     )
 
 
+def _merge_corroboration_signals(host: dict[str, Any]) -> tuple[set[str], set[str]]:
+    mdns_hosts = {
+        short_dns_label(a["value"])
+        for a in host.get("aliases") or ()
+        if a.get("kind") == "mdns_host" and not a.get("demoted") and a.get("value")
+    }
+    service_types = {
+        str(s.get("serviceType") or "").lower()
+        for s in host.get("services") or ()
+        if s.get("serviceType")
+    }
+    return mdns_hosts, service_types
+
+
 def _attach_conservative_merge_suggestions(hosts: list[dict[str, Any]]) -> None:
     """Suggest conservative merges for rotated randomized-MAC hosts.
 
-    Strict invariant: NEVER suggest merging two hosts that are both currently
-    ``online`` (concurrently online distinct MACs are two distinct devices or
-    active interfaces, never a rotated single device).
+    Strict invariants:
+      - NEVER suggest merging two hosts that are both currently ``online``.
+      - Require an additional stable corroborating signal beyond display name
+        alone (shared non-generic mDNS ``host_target`` OR shared non-empty
+        service-type profile).
     """
     by_display: dict[str, list[dict[str, Any]]] = {}
     for host in hosts:
@@ -2027,19 +2371,31 @@ def _attach_conservative_merge_suggestions(hosts: list[dict[str, Any]]) -> None:
         if len(group) < 2:
             continue
         for i, a in enumerate(group):
+            a_hosts, a_svcs = _merge_corroboration_signals(a)
             for b in group[i + 1 :]:
                 if a["presence"] == "online" and b["presence"] == "online":
-                    # Concurrently online MACs are NEVER merged or suggested!
                     continue
-                suggestion_a = {
-                    "candidateHostId": b["id"],
-                    "reason": f"Shared name '{a['displayName']}' with non-concurrent randomized MAC",
-                    "confidence": "medium",
-                }
-                suggestion_b = {
-                    "candidateHostId": a["id"],
-                    "reason": f"Shared name '{b['displayName']}' with non-concurrent randomized MAC",
-                    "confidence": "medium",
-                }
-                a["mergeSuggestions"].append(suggestion_a)
-                b["mergeSuggestions"].append(suggestion_b)
+                b_hosts, b_svcs = _merge_corroboration_signals(b)
+                shared_hosts = {h for h in (a_hosts & b_hosts) if not _is_generic_hostname(h)}
+                shared_svcs = a_svcs & b_svcs
+                if not shared_hosts and not shared_svcs:
+                    continue
+                corroboration = (
+                    f"mDNS host '{sorted(shared_hosts)[0]}'"
+                    if shared_hosts
+                    else f"service profile {sorted(shared_svcs)[0]}"
+                )
+                a["mergeSuggestions"].append(
+                    {
+                        "candidateHostId": b["id"],
+                        "reason": f"Shared name '{a['displayName']}' and {corroboration} with non-concurrent randomized MAC",
+                        "confidence": "medium",
+                    }
+                )
+                b["mergeSuggestions"].append(
+                    {
+                        "candidateHostId": a["id"],
+                        "reason": f"Shared name '{b['displayName']}' and {corroboration} with non-concurrent randomized MAC",
+                        "confidence": "medium",
+                    }
+                )

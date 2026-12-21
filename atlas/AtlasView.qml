@@ -49,15 +49,13 @@ Item {
     onVisibleChanged: if (!visible) hoveredId = ""
     onCurrentChanged: if (rail) rail.contentY = 0
 
-    // Quiet flowing-water pulse timer — runs ONLY while the panel is open and
-    // visible (zero background CPU when closed, no infinite loops).
-    Timer {
-        id: flowTimer
-        interval: 45
-        repeat: true
+    // Silky 60fps vsync-locked water-flow phase — runs ONLY while the panel is
+    // open and visible (zero idle CPU when closed).
+    FrameAnimation {
+        id: flowClock
         running: root.visible && root.panelOpen && !root.empty
         onTriggered: {
-            root.flowPhase = (root.flowPhase + 0.9) % 20
+            root.flowPhase = (root.flowPhase + frameTime * 0.36) % 1.0
         }
     }
 
@@ -291,54 +289,89 @@ Item {
             scale: root.zoom
             transformOrigin: Item.TopLeft
 
+            Behavior on scale {
+                NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+            }
+            Behavior on x {
+                NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+            }
+            Behavior on y {
+                NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+            }
+
             Shape {
                 anchors.fill: parent
                 antialiasing: true
                 layer.enabled: true
                 layer.samples: 4
-                // Calm curved river bed for all routes (soft emerald tint when idle).
+                // Quiet architectural riverbed: smooth solid cubic Bezier conduits.
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: root.traceId
-                        ? Commons.Util.alpha(theme.rule, 0.45)
+                        ? Commons.Util.alpha(theme.rule, 0.42)
                         : Commons.Util.alpha(theme.statusUp, 0.34)
-                    strokeWidth: 1.6 / root.zoom
+                    strokeWidth: 1.5 / root.zoom
                     capStyle: ShapePath.RoundCap
                     joinStyle: ShapePath.RoundJoin
-                    PathSvg { path: root.lines.map(l => l.path).join(" ") }
+                    PathSvg { path: root.lines.filter(l => l.kind !== "slot").map(l => l.path).join(" ") }
                 }
-                // Flowing luminous emerald water droplets along calm background routes.
+                // Faint dashed tether for unconnected external edge slot.
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: root.traceId ? "transparent" : Commons.Util.alpha(theme.statusUp, 0.72)
-                    strokeWidth: 2.2 / root.zoom
+                    strokeColor: Commons.Util.alpha(theme.secondary, 0.28)
+                    strokeWidth: 1.2 / root.zoom
                     strokeStyle: ShapePath.DashLine
-                    capStyle: ShapePath.RoundCap
-                    joinStyle: ShapePath.RoundJoin
-                    dashPattern: [7, 13]
-                    dashOffset: -root.flowPhase
-                    PathSvg { path: root.lines.map(l => l.path).join(" ") }
+                    dashPattern: [4, 6]
+                    PathSvg { path: root.lines.filter(l => l.kind === "slot").map(l => l.path).join(" ") }
                 }
-                // Living Architectural Trace: solid crisp emerald-mint curved river.
+                // Living Architectural Trace: luminous emerald-mint solid river along active branch.
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: theme.statusUp
-                    strokeWidth: 2.8 / root.zoom
+                    strokeWidth: 2.4 / root.zoom
                     capStyle: ShapePath.RoundCap
                     joinStyle: ShapePath.RoundJoin
                     PathSvg { path: root.trace.path }
                 }
-                // Living Architectural Trace: bright flowing water highlights riding the river.
-                ShapePath {
-                    fillColor: "transparent"
-                    strokeColor: Commons.Util.alpha(theme.ink, 0.82)
-                    strokeWidth: 2.0 / root.zoom
-                    strokeStyle: ShapePath.DashLine
-                    capStyle: ShapePath.RoundCap
-                    joinStyle: ShapePath.RoundJoin
-                    dashPattern: [6, 14]
-                    dashOffset: -root.flowPhase * 1.4
-                    PathSvg { path: root.trace.path }
+            }
+
+            // Japanese-architectural flowing water filaments: sleek tapered
+            // strokes gliding smoothly at 60fps along exact cubic Bezier tangents.
+            // Two staggered currents per active route; unrelated currents still
+            // when a Living Architectural Trace is focused.
+            Repeater {
+                model: root.lines
+                delegate: Item {
+                    id: streamItem
+                    required property var modelData
+                    readonly property bool isSlot: modelData.kind === "slot"
+                    readonly property bool isTraced: Boolean(root.trace.activeLines && root.trace.activeLines[modelData.idx])
+                    readonly property bool activeStream: !isSlot && (root.traceId === "" || isTraced)
+                    readonly property real speedMult: isTraced ? 1.35 : 1.0
+                    readonly property real baseOffset: (modelData.idx * 0.29) % 1.0
+
+                    Repeater {
+                        model: 2
+                        delegate: Rectangle {
+                            id: droplet
+                            required property int index
+                            readonly property real t: (root.flowPhase * streamItem.speedMult + streamItem.baseOffset + index * 0.5) % 1.0
+                            readonly property var sample: Routing.sampleCurve(streamItem.modelData.pts, t)
+                            readonly property real filamentLen: streamItem.isTraced ? 18 : 13
+                            readonly property real filamentH: streamItem.isTraced ? 3.0 : 2.2
+
+                            visible: streamItem.activeStream
+                            width: filamentLen
+                            height: filamentH
+                            radius: filamentH / 2
+                            x: sample.x - width / 2
+                            y: sample.y - height / 2
+                            rotation: sample.angle
+                            antialiasing: true
+                            color: streamItem.isTraced ? theme.ink : theme.statusUp
+                            opacity: sample.edgeFade * (streamItem.isTraced ? 0.92 : 0.72)
+                        }
+                    }
                 }
             }
 

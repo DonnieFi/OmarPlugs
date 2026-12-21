@@ -1,19 +1,25 @@
-// Smooth cubic Bezier water-flow routing generator.
-// Leaves every parent card vertically downward and arrives vertically into
-// every child card, forming graceful flowing curves without mechanical elbows.
-function curveBetween(x1, y1, x2, y2) {
+// Smooth cubic Bezier water-flow routing generator with parametric curve
+// sampling for 60fps tangent-aligned flowing water filaments.
+function curveGeometry(x1, y1, x2, y2) {
     if (Math.abs(x1 - x2) <= 1) {
-        return "M" + x1 + " " + y1 + " L" + x2 + " " + y2
+        const my = Math.round((y1 + y2) / 2)
+        return {
+            path: "M" + x1 + " " + y1 + " L" + x2 + " " + y2,
+            pts: [x1, y1, x1, my, x2, my, x2, y2]
+        }
     }
     const dy = y2 - y1
     const bend = Math.round(dy * 0.56)
     const cy1 = y1 + bend
     const cy2 = y2 - bend
-    return "M" + x1 + " " + y1 + " C" + x1 + " " + cy1 + " " + x2 + " " + cy2 + " " + x2 + " " + y2
+    return {
+        path: "M" + x1 + " " + y1 + " C" + x1 + " " + cy1 + " " + x2 + " " + cy2 + " " + x2 + " " + y2,
+        pts: [x1, y1, x1, cy1, x2, cy2, x2, y2]
+    }
 }
 
-function path(a, b) {
-    if (a.y > b.y) return path(b, a)
+function geometry(a, b) {
+    if (a.y > b.y) return geometry(b, a)
     const x = Math.round(a.x + a.width / 2)
     const end = Math.round(b.x + b.width / 2)
     if (a.y === b.y) {
@@ -26,14 +32,41 @@ function path(a, b) {
         const y2 = Math.round(right.y + right.height / 2)
         if (x2 > x1 + 4) {
             const mx = Math.round((x1 + x2) / 2)
-            return "M" + x1 + " " + y1 + " C" + mx + " " + y1 + " " + mx + " " + y2 + " " + x2 + " " + y2
+            return {
+                path: "M" + x1 + " " + y1 + " C" + mx + " " + y1 + " " + mx + " " + y2 + " " + x2 + " " + y2,
+                pts: [x1, y1, mx, y1, mx, y2, x2, y2]
+            }
         }
         const archY = Math.max(6, a.y - 22)
-        return "M" + x + " " + a.y + " C" + x + " " + archY + " " + end + " " + archY + " " + end + " " + b.y
+        return {
+            path: "M" + x + " " + a.y + " C" + x + " " + archY + " " + end + " " + archY + " " + end + " " + b.y,
+            pts: [x, a.y, x, archY, end, archY, end, b.y]
+        }
     }
     const start = Math.round(a.y + a.height)
     const target = Math.round(b.y)
-    return curveBetween(x, start, end, target)
+    return curveGeometry(x, start, end, target)
+}
+
+function path(a, b) {
+    return geometry(a, b).path
+}
+
+// Evaluate point (x, y) and tangent angle (degrees) along cubic Bezier at t in [0, 1].
+function sampleCurve(pts, t) {
+    const u = 1 - t
+    const u2 = u * u
+    const t2 = t * t
+    const x0 = pts[0], y0 = pts[1], x1 = pts[2], y1 = pts[3]
+    const x2 = pts[4], y2 = pts[5], x3 = pts[6], y3 = pts[7]
+    const x = u2 * u * x0 + 3 * u2 * t * x1 + 3 * u * t2 * x2 + t2 * t * x3
+    const y = u2 * u * y0 + 3 * u2 * t * y1 + 3 * u * t2 * y2 + t2 * t * y3
+    const dx = 3 * u2 * (x1 - x0) + 6 * u * t * (x2 - x1) + 3 * t2 * (x3 - x2)
+    const dy = 3 * u2 * (y1 - y0) + 6 * u * t * (y2 - y1) + 3 * t2 * (y3 - y2)
+    const angle = Math.atan2(dy, dx) * 180 / Math.PI
+    // Smooth sine-like fade at endpoints so water emerges & dissolves organically.
+    const edgeFade = t < 0.14 ? (t / 0.14) : t > 0.86 ? ((1 - t) / 0.14) : 1.0
+    return {x, y, angle, edgeFade}
 }
 
 function routes(s, nodes) {
@@ -46,12 +79,13 @@ function routes(s, nodes) {
         const key = JSON.stringify([a.id, b.id, kind])
         if (seen[key]) return
         seen[key] = true
-        lines.push({a: a.id, b: b.id, kind, path: path(a, b)})
+        const g = geometry(a, b)
+        lines.push({a: a.id, b: b.id, kind, path: g.path, pts: g.pts, idx: lines.length})
     }
     const pair = nodes.find(n => n.kind === "resolver")
     const gateway = s.gateway || nodes.find(n => n.id === ((s.meta || {}).networkScope || {}).gatewayHostId)
     const extSlot = nodes.find(n => n.kind === "external-slot")
-    if (extSlot && gateway) link(extSlot.id, gateway.id, "lan")
+    if (extSlot && gateway) link(extSlot.id, gateway.id, "slot")
     if (gateway) for (const n of nodes)
         if (n.band === 1 || n.band === 2) link(gateway.id, n.id, "lan")
     for (const e of s.externalEndpoints || []) {
@@ -68,7 +102,7 @@ function routes(s, nodes) {
 
 // Walk upstream and downstream independently so siblings never become descendants.
 function trace(lines, id) {
-    const active = Object.create(null), paths = []
+    const active = Object.create(null), paths = [], activeLines = Object.create(null)
     if (id) active[id] = true
     for (const forward of [true, false]) {
         const queue = id ? [id] : []
@@ -77,16 +111,18 @@ function trace(lines, id) {
             const next = forward ? l.b : l.a
             if (!queue.includes(next)) queue.push(next)
             active[next] = true
+            activeLines[l.idx] = true
             if (!paths.includes(l.path)) paths.push(l.path)
         }
     }
     const branch = Object.assign({}, active)
     for (const l of lines) {
         if ((l.kind === "dns" && (branch[l.a] || id === l.b)) ||
-            (l.kind === "lan" && (id === l.a || id === l.b))) {
+            ((l.kind === "lan" || l.kind === "slot") && (id === l.a || id === l.b))) {
             active[l.a] = active[l.b] = true
+            activeLines[l.idx] = true
             paths.push(l.path)
         }
     }
-    return {active, path: paths.join(" ")}
+    return {active, activeLines, path: paths.join(" ")}
 }

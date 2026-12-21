@@ -49,9 +49,19 @@ Rectangle {
         : theme.rule
 
     Behavior on opacity {
+        NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
+    }
+    Behavior on color {
+        ColorAnimation { duration: 150; easing.type: Easing.OutCubic }
+    }
+    Behavior on border.color {
+        ColorAnimation { duration: 150; easing.type: Easing.OutCubic }
+    }
+    Behavior on scale {
         NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
     }
-    opacity: dimmed && !selected && !hovered ? 0.34 : 1.0
+    scale: hovered && !isTail ? 1.015 : 1.0
+    opacity: dimmed && !selected && !hovered ? 0.32 : 1.0
 
     // Quiet emerald/semantic tectonic accent edge on healthy, core, and traced nodes.
     Rectangle {

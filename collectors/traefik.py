@@ -39,6 +39,7 @@ from collectors.providers import (
     ProxyProvider,
     ProxyRouteObservation,
     ProxyUpstream,
+    sanitize_provider_error,
     utc_now_iso,
 )
 from plugin_paths import assert_private_secrets_file
@@ -545,7 +546,7 @@ class TraefikProxyProvider(ProxyProvider):
             and not self._allow_insecure_http_auth
         ):
             return (
-                f"Refusing to send Traefik credentials over non-loopback plain HTTP ({self._url}); "
+                "Refusing to send Traefik credentials over non-loopback plain HTTP; "
                 "use HTTPS with CA/pin verification or loopback."
             )
         return None
@@ -575,7 +576,7 @@ class TraefikProxyProvider(ProxyProvider):
                 "providerKind": self.provider_kind,
                 "available": False,
                 "capabilities": list(self.capabilities),
-                "error": f"{type(exc).__name__}: {exc}"[:200],
+                "error": sanitize_provider_error(exc),
             }
 
     def collect(self) -> ObservationBatch:
@@ -617,7 +618,7 @@ class TraefikProxyProvider(ProxyProvider):
                 finished_at=utc_now_iso(),
                 status="unreachable",
                 capabilities=self.capabilities,
-                error=f"{type(exc).__name__}: {exc}"[:240],
+                error=sanitize_provider_error(exc),
                 observations=(),
             )
 

@@ -35,6 +35,7 @@ from collectors.providers import (
     ProxyProvider,
     ProxyRouteObservation,
     ProxyUpstream,
+    sanitize_provider_error,
     utc_now_iso,
 )
 from collectors.traefik import load_private_secrets
@@ -252,7 +253,7 @@ class NpmProxyProvider(ProxyProvider):
             and not self._allow_insecure_http_auth
         ):
             return (
-                f"Refusing to send NPM token over non-loopback plain HTTP ({self._url}); "
+                "Refusing to send NPM token over non-loopback plain HTTP; "
                 "use HTTPS with CA/pin verification or loopback."
             )
         return None
@@ -309,7 +310,7 @@ class NpmProxyProvider(ProxyProvider):
                 "providerKind": self.provider_kind,
                 "available": False,
                 "capabilities": list(self.capabilities),
-                "error": f"{type(exc).__name__}: {exc}"[:200],
+                "error": sanitize_provider_error(exc),
             }
 
     def collect(self) -> ObservationBatch:
@@ -361,7 +362,7 @@ class NpmProxyProvider(ProxyProvider):
                 finished_at=utc_now_iso(),
                 status="unreachable",
                 capabilities=self.capabilities,
-                error=f"{type(exc).__name__}: {exc}"[:240],
+                error=sanitize_provider_error(exc),
                 observations=(),
             )
 
@@ -589,10 +590,7 @@ class StaticProxyProvider(ProxyProvider):
         else:
             try:
                 raw_bytes = self._config_path.read_bytes()
-                if len(raw_bytes) > MAX_RESPONSE_BYTES:
-                    raise RuntimeError(f"static proxy config exceeds {MAX_RESPONSE_BYTES} bytes")
-                payload = json.loads(raw_bytes.decode("utf-8"))
-            except Exception as exc:
+            except OSError:
                 return ObservationBatch(
                     source_id=self.source_id,
                     provider_kind=self.provider_kind,
@@ -600,7 +598,31 @@ class StaticProxyProvider(ProxyProvider):
                     finished_at=utc_now_iso(),
                     status="unreachable",
                     capabilities=self.capabilities,
-                    error=f"{type(exc).__name__}: {exc}"[:240],
+                    error="static_config_read_failed",
+                    observations=(),
+                )
+            if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                return ObservationBatch(
+                    source_id=self.source_id,
+                    provider_kind=self.provider_kind,
+                    started_at=started,
+                    finished_at=utc_now_iso(),
+                    status="unreachable",
+                    capabilities=self.capabilities,
+                    error="static_config_too_large",
+                    observations=(),
+                )
+            try:
+                payload = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return ObservationBatch(
+                    source_id=self.source_id,
+                    provider_kind=self.provider_kind,
+                    started_at=started,
+                    finished_at=utc_now_iso(),
+                    status="unreachable",
+                    capabilities=self.capabilities,
+                    error="invalid_static_json",
                     observations=(),
                 )
 

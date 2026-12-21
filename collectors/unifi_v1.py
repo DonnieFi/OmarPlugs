@@ -55,6 +55,7 @@ from collectors.providers import (
     DnsRecordObservation,
     NetworkProvider,
     ObservationBatch,
+    sanitize_provider_error,
     utc_now_iso,
 )
 from plugin_paths import (
@@ -813,9 +814,7 @@ class UniFiV1Client:
     def _validate_https(self) -> None:
         parsed = urlparse(self._cfg["url"])
         if parsed.scheme.lower() != "https":
-            raise PermissionError(
-                f"Refusing to send UniFi X-API-KEY over non-HTTPS URL ({self._cfg['url']}); HTTPS is required."
-            )
+            raise PermissionError("UniFi HTTPS required")
 
     def get_json(self, path: str, *, query: dict[str, Any] | None = None) -> Any:
         key = self.api_key()
@@ -921,6 +920,18 @@ class UniFiV1Client:
 # ---------------------------------------------------------------------------
 # UniFiNetworkProvider (NetworkProvider) & UniFiDnsProvider (DnsProvider)
 # ---------------------------------------------------------------------------
+
+
+def _safe_unifi_error(exc: BaseException) -> str:
+    if isinstance(exc, UniFiHttpError):
+        return f"unifi HTTP {exc.status_code}"
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"unifi HTTP {exc.code}"
+    if isinstance(exc, PermissionError):
+        return "UniFi HTTPS required"
+    if isinstance(exc, ssl.SSLCertVerificationError) or _is_tls_verify_error(exc):
+        return "unifi_tls_verification_failed"
+    return sanitize_provider_error(exc)
 
 
 def _status_for_error(exc: BaseException) -> str:
@@ -1080,7 +1091,7 @@ class UniFiNetworkProvider(NetworkProvider):
                 "providerKind": self.provider_kind,
                 "available": False,
                 "capabilities": list(self.capabilities),
-                "error": f"{type(exc).__name__}: {exc}"[:200],
+                "error": _safe_unifi_error(exc),
             }
 
     def collect(self) -> ObservationBatch:
@@ -1143,7 +1154,7 @@ class UniFiNetworkProvider(NetworkProvider):
                 finished_at=utc_now_iso(),
                 status=_status_for_error(exc),
                 capabilities=self.capabilities,
-                error=str(exc)[:240],
+                error=_safe_unifi_error(exc),
                 observations=(),
             )
         except Exception as exc:
@@ -1154,7 +1165,7 @@ class UniFiNetworkProvider(NetworkProvider):
                 finished_at=utc_now_iso(),
                 status=_status_for_error(exc),
                 capabilities=self.capabilities,
-                error=f"{type(exc).__name__}: {exc}"[:240],
+                error=_safe_unifi_error(exc),
                 observations=(),
             )
 
@@ -1254,7 +1265,7 @@ class UniFiDnsProvider(DnsProvider):
                 "providerKind": self.provider_kind,
                 "available": False,
                 "capabilities": list(self.capabilities),
-                "error": f"{type(exc).__name__}: {exc}"[:200],
+                "error": _safe_unifi_error(exc),
             }
 
     def collect(self) -> ObservationBatch:
@@ -1310,7 +1321,7 @@ class UniFiDnsProvider(DnsProvider):
                 finished_at=utc_now_iso(),
                 status=_status_for_error(exc),
                 capabilities=self.capabilities,
-                error=str(exc)[:240],
+                error=_safe_unifi_error(exc),
                 observations=(),
             )
         except Exception as exc:
@@ -1321,7 +1332,7 @@ class UniFiDnsProvider(DnsProvider):
                 finished_at=utc_now_iso(),
                 status=_status_for_error(exc),
                 capabilities=self.capabilities,
-                error=f"{type(exc).__name__}: {exc}"[:240],
+                error=_safe_unifi_error(exc),
                 observations=(),
             )
 

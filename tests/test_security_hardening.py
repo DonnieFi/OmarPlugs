@@ -16,7 +16,13 @@ import urllib.request
 from pathlib import Path
 
 from collectors.caddy import CaddyProxyProvider, build_verified_opener
-from collectors.npm import NpmProxyProvider
+from collectors.external import (
+    CloudflareExternalProvider,
+    ModalExternalProvider,
+    TailscaleOverlayProvider,
+    _redact_metadata,
+)
+from collectors.npm import NpmProxyProvider, StaticProxyProvider
 from collectors.traefik import TraefikProxyProvider
 from collectors.unifi_v1 import UniFiDnsProvider
 
@@ -171,6 +177,148 @@ class TestRedirectRefusal(unittest.TestCase):
             target.shutdown()
             target.server_close()
         self.assertEqual(target_seen, [])
+
+
+class TestSecretRedactionAndSafeErrors(unittest.TestCase):
+    def test_proxy_providers_never_leak_secrets_in_errors_or_dicts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sec = Path(td) / "secrets.json"
+            sec.write_text(
+                json.dumps({"token": "TOP-SECRET-TOKEN", "cookie": "SESSION=TOP-SECRET-COOKIE"}),
+                encoding="utf-8",
+            )
+            sec.chmod(0o600)
+
+            tr = TraefikProxyProvider(
+                url="http://127.0.0.1:8080",
+                secrets_path=sec,
+                json_getter=lambda _u, _h, _t: (_ for _ in ()).throw(
+                    RuntimeError("Authorization: Bearer TOP-SECRET-TOKEN failed")
+                ),
+            )
+            tb = tr.collect()
+            self.assertEqual(tb.status, "unreachable")
+            self.assertNotIn("TOP-SECRET", tb.error or "")
+            self.assertNotIn("TOP-SECRET", json.dumps(tb.to_dict()))
+            self.assertNotIn("TOP-SECRET", json.dumps(tr.probe()))
+
+            npm = NpmProxyProvider(
+                url="https://npm.lan",
+                secrets_path=sec,
+                json_getter=lambda _u, _h, _t: (_ for _ in ()).throw(
+                    RuntimeError("Cookie: TOP-SECRET-COOKIE rejected")
+                ),
+            )
+            nb = npm.collect()
+            self.assertEqual(nb.status, "unreachable")
+            self.assertNotIn("TOP-SECRET", nb.error or "")
+            self.assertNotIn("TOP-SECRET", json.dumps(nb.to_dict()))
+            self.assertNotIn("TOP-SECRET", json.dumps(npm.probe()))
+
+            bad_static = Path(td) / "bad.json"
+            bad_static.write_text('{"token":"TOP-SECRET-STATIC"', encoding="utf-8")
+            sb = StaticProxyProvider(config_path=bad_static).collect()
+            self.assertEqual(sb.error, "invalid_static_json")
+            self.assertNotIn("TOP-SECRET", json.dumps(sb.to_dict()))
+
+            caddy = CaddyProxyProvider(
+                endpoint="http://127.0.0.1:2019",
+                fetch_upstreams_health=False,
+                http_getter=lambda _u, _t: (_ for _ in ()).throw(
+                    RuntimeError("SECRET-CADDY-TOKEN rejected")
+                ),
+            )
+            cb = caddy.collect()
+            self.assertNotIn("SECRET-CADDY", cb.error or "")
+            self.assertNotIn("SECRET-CADDY", json.dumps(cb.to_dict()))
+            self.assertNotIn("SECRET-CADDY", json.dumps(caddy.probe()))
+
+            ssh = CaddyProxyProvider(
+                endpoint="ssh://red@caddy.lan",
+                ssh_export_path="/etc/caddy/config.json",
+                runner=lambda _a, _t: (1, "", "ssh password SECRET-SSH-PASSWORD failed"),
+            )
+            ssh_b = ssh.collect()
+            self.assertEqual(ssh_b.error, "ssh_read_failed")
+            self.assertNotIn("SECRET-SSH", json.dumps(ssh_b.to_dict()))
+
+            uni = UniFiDnsProvider(
+                config={"url": "https://192.168.1.1"},
+                api_key="UNIFI-SECRET-KEY",
+                json_getter=lambda _u, _h, _t: (_ for _ in ()).throw(
+                    RuntimeError("X-API-KEY UNIFI-SECRET-KEY invalid")
+                ),
+            )
+            ub = uni.collect()
+            self.assertNotIn("UNIFI-SECRET", ub.error or "")
+            self.assertNotIn("UNIFI-SECRET", json.dumps(ub.to_dict()))
+            self.assertNotIn("UNIFI-SECRET", json.dumps(uni.probe()))
+
+    def test_external_providers_never_leak_cli_stderr_or_tokens(self) -> None:
+        old_tok = os.environ.pop("CLOUDFLARE_API_TOKEN", None)
+        old_acc = os.environ.pop("CLOUDFLARE_ACCOUNT_ID", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                fake_cf = home / "cf"
+                fake_cf.write_text("#!/bin/sh\n", encoding="utf-8")
+                fake_cf.chmod(0o755)
+                cf = CloudflareExternalProvider(
+                    cf_binary=fake_cf,
+                    secrets_path=home / "missing.json",
+                    runner=lambda _a, _t: (1, "", "cf error Bearer CF-SECRET-TOKEN"),
+                )
+                cb = cf.collect()
+                self.assertNotIn("CF-SECRET", cb.error or "")
+                self.assertNotIn("CF-SECRET", json.dumps(cb.to_dict()))
+                self.assertNotIn("CF-SECRET", json.dumps(dict(cb.metadata)))
+
+                fake_modal = home / "modal"
+                fake_modal.write_text("#!/bin/sh\n", encoding="utf-8")
+                fake_modal.chmod(0o755)
+                modal = ModalExternalProvider(
+                    modal_binary=fake_modal,
+                    runner=lambda _a, _t: (1, "", "token MODAL-SECRET-TOKEN invalid"),
+                )
+                mb = modal.collect()
+                self.assertEqual(mb.status, "auth_failed")
+                self.assertNotIn("MODAL-SECRET", mb.error or "")
+                self.assertNotIn("MODAL-SECRET", json.dumps(mb.to_dict()))
+
+                fake_ts = home / "tailscale"
+                fake_ts.write_text("#!/bin/sh\n", encoding="utf-8")
+                fake_ts.chmod(0o755)
+                ts = TailscaleOverlayProvider(
+                    tailscale_binary=fake_ts,
+                    runner=lambda _a, _t: (1, "", "tailscale auth TS-SECRET-TOKEN"),
+                )
+                tb = ts.collect()
+                self.assertEqual(tb.error, "tailscale_status_failed")
+                self.assertNotIn("TS-SECRET", json.dumps(tb.to_dict()))
+        finally:
+            if old_tok is not None:
+                os.environ["CLOUDFLARE_API_TOKEN"] = old_tok
+            if old_acc is not None:
+                os.environ["CLOUDFLARE_ACCOUNT_ID"] = old_acc
+
+    def test_external_metadata_redaction_is_recursive_and_key_precise(self) -> None:
+        meta = {
+            "usageModel": "standard",
+            "author": "red",
+            "auth": {"token": "SECRET-1", "mode": "bearer"},
+            "nested": {
+                "apiKey": "SECRET-2",
+                "items": [{"password": "SECRET-3", "name": "ok"}, {"secretKey": "SECRET-4"}],
+            },
+            "token_id": "SECRET-5",
+        }
+        clean = _redact_metadata(meta)
+        dumped = json.dumps(clean)
+        for secret in ("SECRET-1", "SECRET-2", "SECRET-3", "SECRET-4", "SECRET-5"):
+            self.assertNotIn(secret, dumped)
+        self.assertEqual(clean["usageModel"], "standard")
+        self.assertEqual(clean["author"], "red")
+        self.assertEqual(clean["nested"]["items"][0]["name"], "ok")
 
 
 if __name__ == "__main__":

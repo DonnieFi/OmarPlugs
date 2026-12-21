@@ -42,6 +42,7 @@ from collectors.providers import (
     ProxyProvider,
     ProxyRouteObservation,
     ProxyUpstream,
+    sanitize_provider_error,
     utc_now_iso,
 )
 
@@ -938,9 +939,34 @@ def _default_run_cmd(args: list[str], timeout: float) -> tuple[int, str, str]:
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
-        return 124, "", f"timeout after {timeout}s"
+        return 124, "", "timeout"
     except (FileNotFoundError, OSError) as exc:
-        return 127, "", str(exc)
+        return 127, "", type(exc).__name__
+
+
+_CADDY_ALLOWED_ERROR_CODES = frozenset(
+    {
+        "ssh_read_failed",
+        "caddy_response_too_large",
+        "caddy_http_error",
+        "caddy_unix_http_error",
+        "unsupported_caddy_transport",
+    }
+)
+
+
+def _safe_caddy_error(exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"Caddy HTTP {exc.code}"
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid_caddy_json"
+    if isinstance(exc, PermissionError):
+        return "caddy_permission_denied"
+    if isinstance(exc, OSError):
+        return "caddy_read_failed"
+    if isinstance(exc, RuntimeError) and str(exc) in _CADDY_ALLOWED_ERROR_CODES:
+        return str(exc)
+    return sanitize_provider_error(exc)
 
 
 def _check_caddy_version_advisory(server_header: str | None) -> str | None:
@@ -1112,7 +1138,7 @@ class CaddyProxyProvider(ProxyProvider):
                 if not available:
                     error = f"Caddy admin returned HTTP {status}"
             except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"[:200]
+                error = _safe_caddy_error(exc)
         elif mode == "ssh":
             available = True
         return {
@@ -1169,10 +1195,10 @@ class CaddyProxyProvider(ProxyProvider):
         ]
         rc, stdout, stderr = self._runner(args, self._timeout_s + 2.0)
         if rc != 0:
-            raise RuntimeError(f"ssh read failed (rc={rc}): {stderr.strip()[:160]}")
+            raise RuntimeError("ssh_read_failed")
         raw = stdout.encode("utf-8")
         if len(raw) > MAX_RESPONSE_BYTES:
-            raise RuntimeError(f"ssh response exceeds {MAX_RESPONSE_BYTES} bytes")
+            raise RuntimeError("caddy_response_too_large")
         return raw
 
     def collect(self) -> ObservationBatch:
@@ -1212,11 +1238,11 @@ class CaddyProxyProvider(ProxyProvider):
                     )
                 raw_bytes = p.read_bytes()
                 if len(raw_bytes) > MAX_RESPONSE_BYTES:
-                    raise RuntimeError(f"Caddy export file exceeds {MAX_RESPONSE_BYTES} bytes")
+                    raise RuntimeError("caddy_response_too_large")
             elif mode == "unix":
                 status, headers, raw_bytes = self._fetch_unix(target, "/config/")
                 if status >= 400:
-                    raise RuntimeError(f"Caddy unix admin returned HTTP {status}")
+                    raise RuntimeError("caddy_unix_http_error")
                 if self._fetch_upstreams_health:
                     try:
                         u_status, _uh, u_body = self._fetch_unix(target, "/reverse_proxy/upstreams")
@@ -1227,7 +1253,7 @@ class CaddyProxyProvider(ProxyProvider):
             elif mode in ("http", "https"):
                 status, headers, raw_bytes = self._fetch_http(f"{target}/config/")
                 if status >= 400:
-                    raise RuntimeError(f"Caddy admin returned HTTP {status}")
+                    raise RuntimeError("caddy_http_error")
                 if self._fetch_upstreams_health:
                     try:
                         u_status, _uh, u_body = self._fetch_http(f"{target}/reverse_proxy/upstreams")
@@ -1238,7 +1264,7 @@ class CaddyProxyProvider(ProxyProvider):
             elif mode == "ssh":
                 raw_bytes = self._fetch_via_ssh(target)
             else:
-                raise RuntimeError(f"unsupported Caddy transport {mode!r}")
+                raise RuntimeError("unsupported_caddy_transport")
 
             config = json.loads(raw_bytes.decode("utf-8"))
         except urllib.error.HTTPError as exc:
@@ -1262,7 +1288,7 @@ class CaddyProxyProvider(ProxyProvider):
                 finished_at=utc_now_iso(),
                 status="unreachable",
                 capabilities=self.capabilities,
-                error=f"{type(exc).__name__}: {exc}"[:240],
+                error=_safe_caddy_error(exc),
                 observations=(),
                 metadata={"securityWarnings": warnings},
             )

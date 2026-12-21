@@ -15,6 +15,7 @@ import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -320,6 +321,123 @@ class TestUniFiV1ParsersAndPagination(unittest.TestCase):
         self.assertEqual(validate_snapshot_v3(snap), [])
         snap_cluster = [r for r in snap["records"] if r["owner"] == "cluster.lan"]
         self.assertEqual(len(snap_cluster), 2)
+
+    def test_strict_bool_and_safe_int_parsing(self) -> None:
+        records, _forward = parse_unifi_v1_dns_policies(
+            [
+                {
+                    "id": "p-disabled-str",
+                    "type": "A_RECORD",
+                    "domain": "off.lan",
+                    "ipv4Address": "192.168.1.10",
+                    "enabled": "false",
+                    "ttlSeconds": "not-a-number",
+                },
+                {
+                    "id": "p-enabled-str",
+                    "type": "A_RECORD",
+                    "domain": "on.lan",
+                    "ipv4Address": "192.168.1.11",
+                    "enabled": "true",
+                    "ttlSeconds": "300",
+                },
+                {
+                    "id": "p-srv",
+                    "type": "SRV_RECORD",
+                    "domain": "_svc._tcp.lan",
+                    "serverDomain": "host.lan",
+                    "priority": "bad",
+                    "weight": "bad",
+                    "port": "bad",
+                    "enabled": "1",
+                },
+                {
+                    "id": "p-mx",
+                    "type": "MX_RECORD",
+                    "domain": "mail.lan",
+                    "mailServerDomain": "mx.lan",
+                    "priority": "bad",
+                    "enabled": "0",
+                },
+            ]
+        )
+        by_id = {r.record_id: r for r in records}
+        self.assertFalse(by_id["unifi:dns:p-disabled-str"].enabled)
+        self.assertIsNone(by_id["unifi:dns:p-disabled-str"].ttl)
+        self.assertTrue(by_id["unifi:dns:p-enabled-str"].enabled)
+        self.assertEqual(by_id["unifi:dns:p-enabled-str"].ttl, 300)
+        self.assertEqual(by_id["unifi:dns:p-srv"].value, "0 0 0 host.lan")
+        self.assertTrue(by_id["unifi:dns:p-srv"].enabled)
+        self.assertEqual(by_id["unifi:dns:p-mx"].value, "mx.lan")
+        self.assertFalse(by_id["unifi:dns:p-mx"].enabled)
+
+    def test_pagination_truncation_tracking_and_overlap_dedup(self) -> None:
+        def fake_get_overlap(url: str, _headers: dict[str, str], _timeout: float):
+            parsed = urlparse(url)
+            offset = int(parse_qs(parsed.query).get("offset", ["0"])[0])
+            if parsed.path.endswith("/v1/sites"):
+                return {"data": [{"id": "site-1", "internalReference": "default"}]}
+            if parsed.path.endswith("/dns/policies"):
+                if offset == 0:
+                    return {
+                        "offset": 0,
+                        "limit": 200,
+                        "count": 2,
+                        "totalCount": 4,
+                        "data": [
+                            {"id": "p1", "type": "A_RECORD", "domain": "a.lan", "ipv4Address": "192.168.1.1", "enabled": True},
+                            {"id": "p2", "type": "A_RECORD", "domain": "b.lan", "ipv4Address": "192.168.1.2", "enabled": True},
+                        ],
+                    }
+                return {
+                    "offset": 2,
+                    "limit": 200,
+                    "count": 2,
+                    "totalCount": 4,
+                    "data": [
+                        {"id": "p2", "type": "A_RECORD", "domain": "b.lan", "ipv4Address": "192.168.1.2", "enabled": True},
+                        {"id": "p3", "type": "A_RECORD", "domain": "c.lan", "ipv4Address": "192.168.1.3", "enabled": True},
+                    ],
+                }
+            raise AssertionError(url)
+
+        prov_ok = UniFiDnsProvider(
+            config={"url": "https://192.168.1.1"},
+            api_key="key",
+            json_getter=fake_get_overlap,
+        )
+        batch_ok = prov_ok.collect()
+        self.assertEqual(batch_ok.status, "ok")
+        self.assertFalse(batch_ok.metadata["paginationTruncated"])
+        self.assertEqual([r.record_id for r in batch_ok.observations], ["unifi:dns:p1", "unifi:dns:p2", "unifi:dns:p3"])
+
+        def fake_get_truncated(url: str, _headers: dict[str, str], _timeout: float):
+            parsed = urlparse(url)
+            if parsed.path.endswith("/v1/sites"):
+                return {"data": [{"id": "site-1", "internalReference": "default"}]}
+            if parsed.path.endswith("/dns/policies"):
+                return {
+                    "offset": 0,
+                    "limit": 200,
+                    "count": 1,
+                    "totalCount": 100,
+                    "data": [
+                        {"id": "same", "type": "A_RECORD", "domain": "a.lan", "ipv4Address": "192.168.1.1", "enabled": True}
+                    ],
+                }
+            raise AssertionError(url)
+
+        prov_trunc = UniFiDnsProvider(
+            config={"url": "https://192.168.1.1"},
+            api_key="key",
+            json_getter=fake_get_truncated,
+        )
+        with mock.patch("collectors.unifi_v1.MAX_PAGES", 2):
+            batch_trunc = prov_trunc.collect()
+        self.assertEqual(batch_trunc.status, "partial")
+        self.assertTrue(batch_trunc.metadata["paginationTruncated"])
+        self.assertIn("pagination_truncated", batch_trunc.metadata["warnings"])
+        self.assertEqual(len(batch_trunc.observations), 1)
 
     def test_graceful_fallback_when_older_controller_lacks_dns_policies(self) -> None:
         legacy_data = {

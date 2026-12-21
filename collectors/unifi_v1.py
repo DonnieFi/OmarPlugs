@@ -374,6 +374,42 @@ def pick_site_id(payload: Any, wanted: str = "default") -> str | None:
     return sanitize_plain_text(items[0].get("id")) or None
 
 
+def _parse_bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = sanitize_plain_text(value).lower()
+    if text in ("true", "1", "yes", "on", "enabled"):
+        return True
+    if text in ("false", "0", "no", "off", "disabled", ""):
+        return False
+    return default
+
+
+def _safe_optional_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    text = sanitize_plain_text(value)
+    if not text:
+        return None
+    try:
+        return int(text, 10)
+    except ValueError:
+        return None
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    parsed = _safe_optional_int(value)
+    return default if parsed is None else parsed
+
+
 def _clean_unifi_client_name(raw_name: Any) -> str | None:
     clean = sanitize_plain_text(raw_name)
     if not clean:
@@ -553,9 +589,10 @@ def parse_unifi_v1_dns_policies(
         policy_id = sanitize_plain_text(row.get("id")) or f"idx-{idx}"
         ptype = sanitize_plain_text(row.get("type")).upper()
         owner = normalize_fqdn(row.get("domain"))
-        enabled = bool(row.get("enabled", True))
+        enabled = _parse_bool(row.get("enabled"), default=True)
         raw_ttl = row.get("ttlSeconds")
-        ttl: int | None = int(raw_ttl) if isinstance(raw_ttl, (int, float)) and raw_ttl >= 0 else None
+        parsed_ttl = _safe_optional_int(raw_ttl)
+        ttl: int | None = parsed_ttl if parsed_ttl is not None and parsed_ttl >= 0 else None
 
         if ptype == "FORWARD_DOMAIN":
             nip = normalize_ip(row.get("ipAddress") or row.get("ipv4Address") or row.get("target"))
@@ -593,9 +630,9 @@ def parse_unifi_v1_dns_policies(
         elif ptype == "MX_RECORD":
             mail_srv = normalize_fqdn(row.get("mailServerDomain") or row.get("value"))
             if mail_srv:
-                prio = row.get("priority")
+                prio = _safe_optional_int(row.get("priority"))
                 record_type = "MX"
-                value = f"{int(prio)} {mail_srv}" if isinstance(prio, (int, float)) else mail_srv
+                value = f"{prio} {mail_srv}" if prio is not None else mail_srv
         elif ptype == "TXT_RECORD":
             txt = sanitize_plain_text(row.get("text") or row.get("value"))
             if txt:
@@ -604,9 +641,9 @@ def parse_unifi_v1_dns_policies(
         elif ptype == "SRV_RECORD":
             srv_target = normalize_fqdn(row.get("serverDomain") or row.get("targetDomain") or row.get("target"))
             if srv_target:
-                prio = int(row.get("priority") or 0)
-                weight = int(row.get("weight") or 0)
-                port = int(row.get("port") or 0)
+                prio = _safe_int(row.get("priority"), 0)
+                weight = _safe_int(row.get("weight"), 0)
+                port = _safe_int(row.get("port"), 0)
                 record_type = "SRV"
                 value = f"{prio} {weight} {port} {srv_target}"
 
@@ -801,6 +838,7 @@ class UniFiV1Client:
         self._json_getter = json_getter
         self._fallback_collector = fallback_collector
         self._cached_site_id: str | None = None
+        self._pagination_truncated = False
 
     @property
     def config(self) -> dict[str, Any]:
@@ -855,30 +893,54 @@ class UniFiV1Client:
                 raise
         return json.loads(raw) if raw else {}
 
+    def _reset_pagination_tracking(self) -> None:
+        self._pagination_truncated = False
+
     def get_paginated(self, path: str, *, limit: int = PAGE_LIMIT) -> list[dict[str, Any]]:
         """Fetch all pages via ``offset``/``limit`` up to ``totalCount``."""
-        page_size = max(1, min(int(limit), PAGE_LIMIT))
+        page_size = max(1, min(_safe_int(limit, PAGE_LIMIT), PAGE_LIMIT))
         offset = 0
         collected: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        completed = False
 
         for _ in range(MAX_PAGES):
             payload = self.get_json(path, query={"offset": offset, "limit": page_size})
             items = _page_items(payload)
             if not items:
+                completed = True
                 break
-            collected.extend(items)
+            for item in items:
+                key: str | None = None
+                for field in ("id", "mac", "macAddress", "internalReference", "name"):
+                    val = item.get(field)
+                    if val not in (None, ""):
+                        key = f"{field}:{val}"
+                        break
+                if key is not None:
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                collected.append(item)
 
+            total: int | None = None
             if isinstance(payload, dict) and "totalCount" in payload:
-                total = int(payload.get("totalCount") or 0)
-                page_count = int(payload.get("count") or len(items))
-                offset += page_count if page_count > 0 else len(items)
+                total = _safe_optional_int(payload.get("totalCount"))
+            if total is not None:
+                page_count = _safe_int(payload.get("count"), len(items))
+                step = page_count if page_count > 0 else len(items)
+                offset += step
                 if offset >= total or page_count <= 0:
+                    completed = True
                     break
             else:
                 if len(items) < page_size:
+                    completed = True
                     break
                 offset += len(items)
 
+        if not completed:
+            self._pagination_truncated = True
         return collected
 
     def resolve_site_id(self) -> str:
@@ -1108,6 +1170,7 @@ class UniFiNetworkProvider(NetworkProvider):
                 observations=(),
             )
 
+        self._client._reset_pagination_tracking()
         try:
             site_id = self._client.resolve_site_id()
             raw_clients = self._client.fetch_clients(site_id)
@@ -1180,12 +1243,13 @@ class UniFiNetworkProvider(NetworkProvider):
             source_id=self.source_id,
             observed_at=finished,
         )
+        truncated = bool(self._client._pagination_truncated)
         return ObservationBatch(
             source_id=self.source_id,
             provider_kind=self.provider_kind,
             started_at=started,
             finished_at=finished,
-            status="ok",
+            status="partial" if truncated else "ok",
             capabilities=self.capabilities,
             observations=tuple((*device_obs, *client_obs)),
             metadata={
@@ -1193,6 +1257,8 @@ class UniFiNetworkProvider(NetworkProvider):
                 "connectedClientCount": len(client_obs),
                 "deviceCount": len(device_obs),
                 "clientDetails": client_details,
+                "paginationTruncated": truncated,
+                "warnings": ["pagination_truncated"] if truncated else [],
                 "notes": [
                     "Integration API v1 /clients returns connected clients only; absence does not imply offline."
                 ],
@@ -1282,6 +1348,7 @@ class UniFiDnsProvider(DnsProvider):
                 observations=(),
             )
 
+        self._client._reset_pagination_tracking()
         try:
             site_id = self._client.resolve_site_id()
             raw_policies = self._client.fetch_dns_policies(site_id)
@@ -1342,12 +1409,13 @@ class UniFiDnsProvider(DnsProvider):
             source_id=self.source_id,
             observed_at=finished,
         )
+        truncated = bool(self._client._pagination_truncated)
         return ObservationBatch(
             source_id=self.source_id,
             provider_kind=self.provider_kind,
             started_at=started,
             finished_at=finished,
-            status="ok",
+            status="partial" if truncated else "ok",
             capabilities=self.capabilities,
             observations=tuple(records),
             metadata={
@@ -1356,6 +1424,8 @@ class UniFiDnsProvider(DnsProvider):
                 "disabledCount": sum(1 for r in records if not r.enabled),
                 "forwardDomains": forward_domains,
                 "clientLocalDnsInspected": False,
+                "paginationTruncated": truncated,
+                "warnings": ["pagination_truncated"] if truncated else [],
                 "limitations": [CLIENT_LOCAL_DNS_LIMITATION],
             },
         )

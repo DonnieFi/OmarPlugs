@@ -12,6 +12,11 @@ QtObject {
     // "" | "host" | "record" | "diff" | "route" | "resolver" | "source" | "group"
     property string selectedKind: ""
 
+    // Remembered cross-view selections: preserved across 1/2/3 view switches
+    // so choosing a host in Atlas carries into Hosts & DNS and back.
+    property string selectedHostId: ""
+    property string selectedDiffId: ""
+
     property string filterText: ""
     // "all" | "attention" | "hosts" | "dns" | "routes" | "new"
     property string filterMode: "all"
@@ -32,6 +37,51 @@ QtObject {
     signal focusFilterRequested()
     signal restorePanelFocusRequested()
 
+    property bool _syncGuard: false
+
+    onSelectedIdChanged: root._syncSelectionMemory()
+    onSelectedKindChanged: root._syncSelectionMemory()
+    onSelectedHostIdChanged: {
+        if (root._syncGuard) return
+        const id = String(root.selectedHostId || "")
+        if (id !== "" && (root.selectedKind !== "host" || root.selectedId !== id)) {
+            root._syncGuard = true
+            root.selectedKind = "host"
+            root.selectedId = id
+            root._syncGuard = false
+        }
+    }
+    onSelectedDiffIdChanged: {
+        if (root._syncGuard) return
+        const id = String(root.selectedDiffId || "")
+        if (id !== "" && (root.selectedKind !== "diff" || root.selectedId !== id)) {
+            root._syncGuard = true
+            root.selectedKind = "diff"
+            root.selectedId = id
+            root._syncGuard = false
+        }
+    }
+
+    function _syncSelectionMemory() {
+        if (root._syncGuard) return
+        if (root.selectedKind === "host" && root.selectedHostId !== root.selectedId) {
+            root.selectedHostId = root.selectedId
+        } else if (root.selectedKind === "diff" && root.selectedDiffId !== root.selectedId) {
+            root.selectedDiffId = root.selectedId
+        }
+    }
+
+    function _applySelection(id, kind) {
+        const nextId = String(id || "")
+        const nextKind = String(kind || "")
+        root._syncGuard = true
+        if (root.selectedKind !== nextKind) root.selectedKind = nextKind
+        if (root.selectedId !== nextId) root.selectedId = nextId
+        if (nextKind === "host" && root.selectedHostId !== nextId) root.selectedHostId = nextId
+        else if (nextKind === "diff" && root.selectedDiffId !== nextId) root.selectedDiffId = nextId
+        root._syncGuard = false
+    }
+
     function setView(viewName) {
         const v = String(viewName || "")
         if (v !== "atlas" && v !== "ledger" && v !== "sources") return
@@ -41,24 +91,29 @@ QtObject {
     }
 
     function select(id, kind, openInspector) {
-        root.selectedId = String(id || "")
-        root.selectedKind = String(kind || "")
+        root._applySelection(id, kind)
         if (openInspector !== undefined) {
             root.inspectorOpen = Boolean(openInspector)
         }
     }
 
+    function selectHost(id, openInspector) {
+        root.select(id, "host", openInspector)
+    }
+
+    function selectDiff(id, openInspector) {
+        root.select(id, "diff", openInspector)
+    }
+
     function inspectInLedger(id, kind) {
-        root.selectedId = String(id || "")
-        root.selectedKind = String(kind || "host")
+        root._applySelection(id, kind || "host")
         root.inspectorOpen = true
         root.activeView = "ledger"
         root.restorePanelFocusRequested()
     }
 
     function inspectInAtlas(id, kind) {
-        root.selectedId = String(id || "")
-        root.selectedKind = String(kind || "host")
+        root._applySelection(id, kind || "host")
         root.inspectorOpen = true
         root.activeView = "atlas"
         root.restorePanelFocusRequested()

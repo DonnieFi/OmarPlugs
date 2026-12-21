@@ -44,9 +44,9 @@ def write_modules(tmp):
 class TestShell(unittest.TestCase):
     @unittest.skipUnless(UI.is_dir() and RUNNER.exists(), "Requires Omarchy and QtTest")
     def test_panel_and_supervisor(self):
-        fixture = ROOT.parent / "phase1/fixtures/snapshot_v3_demo.json"
+        fixture = ROOT / "fixtures/snapshot_v3_demo.json"
         if not fixture.exists():
-            fixture = ROOT / "fixtures/snapshot_v3_demo.json"
+            fixture = ROOT.parent / "phase1/fixtures/snapshot_v3_demo.json"
         if not fixture.exists():
             self.skipTest("Phase 1 demo fixture unavailable")
         with tempfile.TemporaryDirectory() as temp:
@@ -65,4 +65,5 @@ class TestShell(unittest.TestCase):
                 env=dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software"),
                 capture_output=True, text=True, timeout=15,
             )
+            self.assertNotIn("QWARN", proc.stdout, proc.stdout + proc.stderr)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

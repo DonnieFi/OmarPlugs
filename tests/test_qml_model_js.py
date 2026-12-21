@@ -57,6 +57,25 @@ def _parse_colors_toml(path: Path) -> dict[str, str]:
 
 
 class TestModelJs(unittest.TestCase):
+    def test_ledger_details(self) -> None:
+        driver = _load_qml_js("inspector/Details.js") + """
+const mac = "aa:bb:cc:dd:ee:ff"
+const result = {
+    gates: [{allowWake:true}, {primaryMac:mac}, {primaryMac:mac, supportsWol:true},
+        {primaryMac:mac, allowWake:true, supportsWol:false},
+        {primaryMac:mac, interfaces:[{mac, wolEnabled:true}]}].map(wakeAllowed),
+    names: names({dnsNames:["Git.LAN"]}, [{owner:"git.lan"}, {owner:"lab.lan"}]),
+    label: join(["UNIX?", "a".repeat(32), "server"]),
+    proxy: route({hostPatterns:["git.lan"], tls:true, upstreams:[{dial:"host:3000"}]})
+}
+""" + _print_result_js()
+        result = _run_js(driver)
+        self.assertEqual(result["gates"], [False, False, False, False, True])
+        self.assertEqual(result["names"], ["git.lan", "lab.lan"])
+        self.assertEqual(result["label"], "server")
+        self.assertIn("TLS", result["proxy"])
+        self.assertIn("host:3000", result["proxy"])
+
     def test_format_units_and_stats(self) -> None:
         driver = _load_qml_js("model/Format.js") + """
 const result = {

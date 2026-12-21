@@ -173,7 +173,7 @@ Item {
     property real contentHeight
     property real padding: 10
     function fittedContentWidth(w) {
-        return Math.min(490, w);
+        return Math.min(anchorItem.width - 10, w);
     }
     function fittedContentHeight(h) {
         return Math.min(600, h + 32);

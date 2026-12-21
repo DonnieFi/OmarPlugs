@@ -169,5 +169,66 @@ Item {
             verify(bridge.openHttps("HTTPS://user:pass@host/path?q=@"));
             compare(Commons.Util.argv[1], "HTTPS://host/path?q=@");
         }
+        function test_ledger() {
+            const data = JSON.parse(demo);
+            data.externalEndpoints = [{platform:"Modal", hostname:"api.modal.run", status:"online"}];
+            verify(store.applyRaw(JSON.stringify(data), true));
+            nav.setView("ledger");
+            nav.select("", "", false);
+            nav.restorePanelFocusRequested();
+            wait(40);
+            const ledger = findChild(panel, "ledger");
+            verify(ledger);
+            host.width = 1100;
+            wait(30);
+            verify(ledger.width > 720);
+            compare(ledger.groups.online.length, 7);
+            compare(ledger.groups.offline.length, 0);
+            compare(ledger.groups.drift.length, 2);
+            compare(ledger.groups.external.length, 1);
+            nav.filterText = "modal.run";
+            compare(ledger.groups.all.length, 1);
+            compare(ledger.groups.online.length, 0);
+            nav.filterText = "";
+            compare(ledger.devices.length, 5);
+            verify(!ledger.devicesOpen);
+            nav.select("group:devices", "group", false);
+            keyClick(Qt.Key_Return);
+            verify(ledger.devicesOpen);
+            keyClick(Qt.Key_Space);
+            verify(!ledger.devicesOpen);
+            nav.filterMode = "external";
+            compare(ledger.ledgerEntries.length, 0);
+            compare(findChild(ledger, "externalSection").endpoints[0].hostname, "api.modal.run");
+            nav.filterMode = "drift";
+            keyClick(Qt.Key_Down);
+            keyClick(Qt.Key_Space);
+            wait(40);
+            const comparison = findChild(ledger, "dnsComparison");
+            verify(comparison);
+            compare(Object.keys(comparison.answers).length, 2);
+            keyClick(Qt.Key_Escape);
+            verify(!nav.inspectorOpen);
+            nav.filterMode = "all";
+            nav.select(store.hosts[0].id, "host", true);
+            wait(50);
+            verify(!findChild(ledger, "hostInspector").canWake);
+            data.hosts[0].badges.push("wol-enabled");
+            verify(store.applyRaw(JSON.stringify(data), true));
+            wait(50);
+            const wake = findChild(ledger, "wakeAction");
+            verify(wake.visible);
+            wake.clicked();
+            const dialog = findChild(ledger, "wakeConfirmation");
+            verify(dialog.opened);
+            compare(dialog.selectedIndex, 0);
+            keyClick(Qt.Key_Return);
+            verify(!dialog.opened);
+            verify(!bridge._wakeProc.running);
+            wake.clicked();
+            keyClick(Qt.Key_Right);
+            keyClick(Qt.Key_Return);
+            verify(bridge._wakeProc.running);
+        }
     }
 }

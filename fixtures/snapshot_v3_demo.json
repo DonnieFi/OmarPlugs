@@ -437,7 +437,12 @@
           "dial": "192.168.1.176:8080",
           "sourceId": "caddy:yanagiba",
           "observedAt": "2026-12-21T15:00:00Z",
-          "provenance": "configured"
+          "provenance": "configured",
+          "routeId": "route:files.lan",
+          "upstreamId": "up:files.lan",
+          "pathPatterns": [
+            "/"
+          ]
         }
       ],
       "badges": [],
@@ -530,7 +535,12 @@
           "dial": "192.168.1.178:8123",
           "sourceId": "caddy:yanagiba",
           "observedAt": "2026-12-21T15:00:00Z",
-          "provenance": "configured"
+          "provenance": "configured",
+          "routeId": "route:ha.lan",
+          "upstreamId": "up:ha.lan",
+          "pathPatterns": [
+            "/"
+          ]
         }
       ],
       "badges": [],
@@ -658,7 +668,12 @@
           "dial": "192.168.1.64:3000",
           "sourceId": "caddy:yanagiba",
           "observedAt": "2026-12-21T15:00:00Z",
-          "provenance": "configured"
+          "provenance": "configured",
+          "routeId": "route:git.lan",
+          "upstreamId": "up:git.lan",
+          "pathPatterns": [
+            "/"
+          ]
         }
       ],
       "badges": [
@@ -1046,7 +1061,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.178"
+      ]
     },
     {
       "id": "if:8c:3b:4a:5b:1a:04",
@@ -1069,7 +1087,11 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.64",
+        "addr:fd2f:f244:af36:9a81::64"
+      ]
     },
     {
       "id": "if:c4:ef:bb:5a:92:73",
@@ -1089,7 +1111,8 @@
       "addresses": [],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": []
     },
     {
       "id": "if:bc:24:11:44:88:10",
@@ -1111,7 +1134,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.10"
+      ]
     },
     {
       "id": "if:44:bd:8d:78:e1:88",
@@ -1133,7 +1159,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.195"
+      ]
     },
     {
       "id": "if:00:23:24:6d:cf:1c",
@@ -1155,7 +1184,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.7"
+      ]
     },
     {
       "id": "if:dc:a6:32:15:ee:ae",
@@ -1177,7 +1209,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.11"
+      ]
     },
     {
       "id": "if:dc:a6:32:15:ee:af",
@@ -1199,7 +1234,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.12"
+      ]
     },
     {
       "id": "if:00:0e:58:c6:6a:c6",
@@ -1221,7 +1259,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.161"
+      ]
     },
     {
       "id": "if:0e:9e:a5:44:12:88",
@@ -1243,7 +1284,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.239"
+      ]
     },
     {
       "id": "if:d8:b3:70:18:b4:da",
@@ -1265,7 +1309,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.1"
+      ]
     },
     {
       "id": "if:ec:8e:b5:77:66:a9",
@@ -1287,7 +1334,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.177"
+      ]
     },
     {
       "id": "if:84:a9:3e:e9:9d:e7",
@@ -1309,7 +1359,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.57"
+      ]
     },
     {
       "id": "if:18:c0:4d:69:2e:a6",
@@ -1331,7 +1384,10 @@
       ],
       "sourceId": "local:network",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "addressIds": [
+        "addr:192.168.1.176"
+      ]
     }
   ],
   "addresses": [
@@ -1551,7 +1607,12 @@
       "mdnsEnabled": false,
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "scope": "link",
+      "fresh": true,
+      "contributingSourceIds": [
+        "pihole:suji"
+      ]
     },
     {
       "id": "resolver:192.168.1.11",
@@ -1572,7 +1633,12 @@
       "mdnsEnabled": false,
       "sourceId": "pihole:aka",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "observed"
+      "provenance": "observed",
+      "scope": "link",
+      "fresh": true,
+      "contributingSourceIds": [
+        "pihole:aka"
+      ]
     }
   ],
   "records": [
@@ -1588,7 +1654,10 @@
       "hostId": "host:4d1b8caabe37",
       "sourceId": "pihole:aka",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.11"
     },
     {
       "id": "rec:afe3e0218c9b",
@@ -1602,7 +1671,10 @@
       "hostId": "host:4d1b8caabe37",
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     },
     {
       "id": "rec:b2c52a84459f",
@@ -1616,7 +1688,10 @@
       "hostId": "host:773bdc1dbaba",
       "sourceId": "pihole:aka",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.11"
     },
     {
       "id": "rec:40c2663feff2",
@@ -1630,7 +1705,10 @@
       "hostId": "host:773bdc1dbaba",
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     },
     {
       "id": "rec:37306a4688a9",
@@ -1644,7 +1722,10 @@
       "hostId": "host:fbcda387a4da",
       "sourceId": "pihole:aka",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.11"
     },
     {
       "id": "rec:45adb8cff6f3",
@@ -1658,7 +1739,10 @@
       "hostId": "host:fbcda387a4da",
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     },
     {
       "id": "rec:cf18ef6d5485",
@@ -1672,7 +1756,10 @@
       "hostId": "host:153ba61fe406",
       "sourceId": "pihole:aka",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.11"
     },
     {
       "id": "rec:7b9c7bc73256",
@@ -1686,7 +1773,10 @@
       "hostId": "host:153ba61fe406",
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     },
     {
       "id": "rec:2756bead2a53",
@@ -1700,7 +1790,10 @@
       "hostId": "host:2ba43c79b3a1",
       "sourceId": "pihole:aka",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.11"
     },
     {
       "id": "rec:2254c7b878a2",
@@ -1714,7 +1807,10 @@
       "hostId": "host:2ba43c79b3a1",
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     },
     {
       "id": "rec:74c8c385f7ab",
@@ -1728,7 +1824,10 @@
       "hostId": "host:fbcda387a4da",
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     },
     {
       "id": "rec:7a037981cc82",
@@ -1742,7 +1841,10 @@
       "hostId": null,
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     },
     {
       "id": "rec:fd46da32c5a7",
@@ -1756,7 +1858,10 @@
       "hostId": "host:deb601829135",
       "sourceId": "pihole:aka",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.11"
     },
     {
       "id": "rec:ad7bb4358395",
@@ -1770,7 +1875,10 @@
       "hostId": "host:deb601829135",
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     },
     {
       "id": "rec:fa4a1ea1bc11",
@@ -1784,7 +1892,10 @@
       "hostId": "host:ce7e2786e64b",
       "sourceId": "pihole:aka",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.11"
     },
     {
       "id": "rec:2e94fa2ba0f1",
@@ -1798,7 +1909,10 @@
       "hostId": "host:ce7e2786e64b",
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     },
     {
       "id": "rec:753c35ee1c6a",
@@ -1812,7 +1926,10 @@
       "hostId": "host:5e8452ce3746",
       "sourceId": "pihole:aka",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.11"
     },
     {
       "id": "rec:f9f37c0d5b84",
@@ -1826,7 +1943,10 @@
       "hostId": "host:5e8452ce3746",
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     },
     {
       "id": "rec:d4c38947d4a6",
@@ -1840,7 +1960,10 @@
       "hostId": "host:4d1b8caabe37",
       "sourceId": "pihole:aka",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.11"
     },
     {
       "id": "rec:2e13d275f804",
@@ -1854,7 +1977,10 @@
       "hostId": "host:4d1b8caabe37",
       "sourceId": "pihole:suji",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "view": null,
+      "nativeId": null,
+      "resolverId": "resolver:192.168.1.7"
     }
   ],
   "dnsDiffs": [
@@ -1863,48 +1989,80 @@
       "owner": "media.lan",
       "kind": "effective_drift",
       "severity": "warn",
-      "summary": "suji answers 192.168.1.176 while aka has no record (NXDOMAIN)",
+      "summary": "suji answers 192.168.1.176 for media.lan. On aka, *.lan answers 192.168.1.10.",
       "resolvers": {
         "resolver:192.168.1.7": {
           "name": "suji",
           "answers": [
             "192.168.1.176"
           ],
-          "status": "ok"
+          "status": "ok",
+          "rcode": "NOERROR",
+          "wildcardMatch": false,
+          "matchedOwner": "media.lan",
+          "recordIds": [
+            "rec:74c8c385f7ab"
+          ]
         },
         "resolver:192.168.1.11": {
           "name": "aka",
-          "answers": [],
-          "status": "ok"
+          "answers": [
+            "192.168.1.10"
+          ],
+          "status": "ok",
+          "rcode": "NOERROR",
+          "wildcardMatch": true,
+          "matchedOwner": "*.lan",
+          "recordIds": [
+            "rec:6f6ef41ba21a"
+          ]
         }
       },
       "sourceId": "dns:diff",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "derived"
+      "provenance": "derived",
+      "recordType": "A",
+      "comparisonMode": "effective"
     },
     {
       "id": "diff:oldbox.lan",
       "owner": "oldbox.lan",
       "kind": "dangling_a",
       "severity": "warn",
-      "summary": "suji points oldbox.lan to 192.168.1.250 with no known host owner; absent on aka",
+      "summary": "suji points oldbox.lan to unclaimed 192.168.1.250. On aka, *.lan answers 192.168.1.10.",
       "resolvers": {
         "resolver:192.168.1.7": {
           "name": "suji",
           "answers": [
             "192.168.1.250"
           ],
-          "status": "ok"
+          "status": "ok",
+          "rcode": "NOERROR",
+          "wildcardMatch": false,
+          "matchedOwner": "oldbox.lan",
+          "recordIds": [
+            "rec:7a037981cc82"
+          ]
         },
         "resolver:192.168.1.11": {
           "name": "aka",
-          "answers": [],
-          "status": "ok"
+          "answers": [
+            "192.168.1.10"
+          ],
+          "status": "ok",
+          "rcode": "NOERROR",
+          "wildcardMatch": true,
+          "matchedOwner": "*.lan",
+          "recordIds": [
+            "rec:6f6ef41ba21a"
+          ]
         }
       },
       "sourceId": "dns:diff",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "derived"
+      "provenance": "derived",
+      "recordType": "A",
+      "comparisonMode": "effective"
     }
   ],
   "routes": [
@@ -1922,7 +2080,8 @@
           "host": "192.168.1.64",
           "port": 3000,
           "scheme": "http",
-          "backendHostId": "host:2ba43c79b3a1"
+          "backendHostId": "host:2ba43c79b3a1",
+          "id": "up:git.lan"
         }
       ],
       "proxyHostId": "host:4d1b8caabe37",
@@ -1948,7 +2107,8 @@
           "host": "192.168.1.176",
           "port": 8080,
           "scheme": "http",
-          "backendHostId": "host:fbcda387a4da"
+          "backendHostId": "host:fbcda387a4da",
+          "id": "up:files.lan"
         }
       ],
       "proxyHostId": "host:4d1b8caabe37",
@@ -1974,7 +2134,8 @@
           "host": "192.168.1.178",
           "port": 8123,
           "scheme": "http",
-          "backendHostId": "host:153ba61fe406"
+          "backendHostId": "host:153ba61fe406",
+          "id": "up:ha.lan"
         }
       ],
       "proxyHostId": "host:4d1b8caabe37",
@@ -2000,7 +2161,12 @@
       "dial": "192.168.1.64:3000",
       "sourceId": "caddy:yanagiba",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "routeId": "route:git.lan",
+      "upstreamId": "up:git.lan",
+      "pathPatterns": [
+        "/"
+      ]
     },
     {
       "id": "edge:92052a305f83",
@@ -2014,7 +2180,12 @@
       "dial": "192.168.1.176:8080",
       "sourceId": "caddy:yanagiba",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "routeId": "route:files.lan",
+      "upstreamId": "up:files.lan",
+      "pathPatterns": [
+        "/"
+      ]
     },
     {
       "id": "edge:655538f51e3a",
@@ -2028,7 +2199,12 @@
       "dial": "192.168.1.178:8123",
       "sourceId": "caddy:yanagiba",
       "observedAt": "2026-12-21T15:00:00Z",
-      "provenance": "configured"
+      "provenance": "configured",
+      "routeId": "route:ha.lan",
+      "upstreamId": "up:ha.lan",
+      "pathPatterns": [
+        "/"
+      ]
     },
     {
       "id": "edge:915d008d00f2",
@@ -2239,7 +2415,7 @@
       "confidence": 0.95,
       "state": "open",
       "title": "Resolver drift on media.lan",
-      "detail": "suji resolves media.lan -> 192.168.1.176 (deba), while aka returns no answer.",
+      "detail": "suji resolves media.lan to deba (192.168.1.176). On aka, *.lan resolves it to yanagiba (192.168.1.10).",
       "subjects": [
         "host:5e8452ce3746",
         "host:773bdc1dbaba",
@@ -3506,9 +3682,14 @@
     "dnsRecordsTotal": 20,
     "dnsDiffCount": 2,
     "routesTotal": 3,
+    "externalEndpointsTotal": 0,
     "incidentsCount": 2,
     "resolversHealthy": 2,
     "resolversTotal": 2,
+    "sourcesTotal": 4,
+    "sourcesHealthy": 4,
+    "sourcesDegraded": 0,
     "overallStatus": "attention"
-  }
+  },
+  "externalEndpoints": []
 }

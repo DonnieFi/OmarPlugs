@@ -24,9 +24,12 @@ def ensure_private_dir(path: Path) -> Path:
     return path
 
 
-def atomic_write_json(path: Path, value: Any, *, indent: int | None = 2) -> Path:
+def atomic_write_json(path: Path, value: Any, *, indent: int | None = 2, private_parent: bool = True) -> Path:
     """Write via a per-call temp file in the same dir, then rename. Safe under concurrent writers."""
-    ensure_private_dir(path.parent)
+    if private_parent:
+        ensure_private_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     tmp = Path(tmp_name)
     try:
@@ -99,9 +102,14 @@ def state_dir() -> Path:
     every 8 seconds) reloaded the plugin about once a second: measured at 296
     reloads in five minutes, which makes the panel unusable while it is open.
     """
+    return ensure_private_dir(state_dir_path())
+
+
+def state_dir_path() -> Path:
+    """Compute the state path without creating or changing directories."""
     base = os.environ.get("XDG_STATE_HOME") or ""
     root = Path(base) if base else Path.home() / ".local" / "state"
-    return ensure_private_dir(root / "lanarchy")
+    return root / "lanarchy"
 
 
 def pycache_env() -> dict:

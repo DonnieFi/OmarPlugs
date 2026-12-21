@@ -5,6 +5,11 @@ import ast
 import inspect
 import sys
 import unittest
+from dataclasses import FrozenInstanceError, replace
+from threading import Event
+from unittest.mock import patch
+
+from collectors import ExternalProvider, ExternalEndpointObservation
 from pathlib import Path
 
 from collectors.local_net import LocalDnsProvider, LocalNetworkProvider
@@ -139,12 +144,62 @@ class _FailingNetworkProvider(NetworkProvider):
 
 
 class TestProvidersContract(unittest.TestCase):
+    def test_external_contract(self):
+        endpoint = ExternalEndpointObservation("one", "edge", "worker", utc_now_iso(),
+                                               kind="function", upstreams=("api.lan:80",))
+
+        class Edge(ExternalProvider):
+            source_id = "edge"
+
+            def collect(self):
+                ts = utc_now_iso()
+                return ObservationBatch("edge", self.provider_kind, ts, ts, "ok", observations=(endpoint,))
+
+        registry = ProviderRegistry()
+        registry.register(Edge())
+        batch, = registry.collect_all(kinds=["external"])
+        self.assertEqual(batch.to_dict()["observations"][0]["kind"], "function")
+        with self.assertRaises(FrozenInstanceError):
+            endpoint.status = "down"
+
+    def test_reject_foreign_batches_and_suppress_credentials(self):
+        registry = ProviderRegistry()
+        provider = _StubDnsProvider()
+        registry.register(provider)
+        good = provider.collect()
+        for bad in (replace(good, source_id="other"), replace(good, provider_kind="proxy"),
+                    replace(good, observations=(replace(good.observations[0], source_id="other"),))):
+            with patch.object(provider, "collect", return_value=bad):
+                batch, = registry.collect_all()
+                self.assertEqual((batch.status, batch.observations), ("unreachable", ()))
+        secret = "Authorization: Bearer secret\nTraceback"
+        with patch.object(provider, "collect", side_effect=RuntimeError(secret)):
+            batch, = registry.collect_all()
+            self.assertEqual(batch.to_coverage_dict()["error"], "RuntimeError")
+        with patch.object(provider, "collect", return_value=replace(good, error=secret)):
+            self.assertNotIn("secret", registry.collect_all()[0].error)
+
+    def test_deadline_preserves_healthy_sibling(self):
+        registry = ProviderRegistry()
+        slow = _StubDnsProvider()
+        registry.register(slow)
+        registry.register(_StubProxyProvider())
+        stop = Event()
+        try:
+            with patch.object(slow, "collect", side_effect=lambda: stop.wait(2)):
+                failed, healthy = registry.collect_all(timeout_s=0.08)
+                self.assertEqual(failed.error, "ProviderTimeout")
+                self.assertEqual(healthy.status, "ok")
+        finally:
+            stop.set()
+
     def test_zero_write_or_mutation_methods_on_provider_contracts(self) -> None:
         provider_classes = (
             BaseProvider,
             DnsProvider,
             ProxyProvider,
             NetworkProvider,
+            ExternalProvider,
             LocalNetworkProvider,
             LocalDnsProvider,
             ProviderRegistry,

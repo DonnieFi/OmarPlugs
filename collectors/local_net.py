@@ -1,15 +1,16 @@
 """Zero-config local Linux collector for Lanarchy 1.0.
 
 Works out-of-the-box with zero configuration, zero root privileges, and zero
-API keys, completing a passive fast pass in <= 3 seconds using only the Python
-3 standard library and standard local read-only Linux utilities/files:
+API keys, completing a passive fast pass within a bounded wall-clock budget
+(<= 3 seconds) using only the Python 3 standard library and local read-only
+Linux utilities/files:
   - ``ip -j link``, ``ip -j addr``, ``ip -j route show default``
   - ``/sys/class/net/*/speed``, ``/sys/class/net/*/wireless``, ``/proc/net/dev``
   - ``ip -j neigh`` (handling JSON array ``state`` honestly)
   - ``/etc/hosts``
   - ``resolvectl status --json=short`` (with graceful ``/etc/resolv.conf`` fallback)
-  - ``avahi-browse -artpk`` (cache dump, ``=`` resolved lines only)
-  - Fast parallel PTR lookup for discovered LAN neighbors
+  - ``avahi-browse -artpkc`` (cache dump, ``=`` resolved lines only, escape-aware)
+  - Deadline-bounded parallel PTR lookup (no process-global socket timeout mutation)
 
 Strictly read-only: zero writes, zero ping sweeps, zero port scans, zero SSH.
 """
@@ -21,6 +22,7 @@ import os
 import re
 import socket
 import subprocess
+import selectors
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -47,16 +49,19 @@ from collectors.providers import (
     Observation,
     ObservationBatch,
     ResolverStatusObservation,
+    run_with_deadline,
     utc_now_iso,
 )
 
 C_LOCALE: dict[str, str] = dict(os.environ, LC_ALL="C", LANG="C")
 
 CMD_TIMEOUT_S = 2.0
-AVAHI_TIMEOUT_S = 2.5
+AVAHI_TIMEOUT_S = 2.2
 PTR_TIMEOUT_S = 0.8
 PTR_MAX_WORKERS = 12
 PING_TIMEOUT_S = 1.5
+COLLECTION_DEADLINE_S = 2.8
+MAX_CMD_OUTPUT_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap per subprocess stream
 
 SYNTHETIC_HOST_NAMES: frozenset[str] = frozenset(
     {
@@ -83,22 +88,49 @@ CommandRunner = Callable[[list[str], float], tuple[int, str, str]]
 FileReader = Callable[[Path], str]
 
 
-def _default_run(args: list[str], timeout: float = CMD_TIMEOUT_S) -> tuple[int, str, str]:
+def _default_run(
+    args: list[str],
+    timeout: float = CMD_TIMEOUT_S,
+    *,
+    max_output_bytes: int = MAX_CMD_OUTPUT_BYTES,
+) -> tuple[int, str, str]:
+    """Run a subprocess with shell=False, wall-clock timeout, and bounded output capture."""
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             args,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=C_LOCALE,
         )
-        return proc.returncode, proc.stdout or "", proc.stderr or ""
-    except subprocess.TimeoutExpired as exc:
-        partial_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        return 124, partial_out, f"timeout after {timeout}s"
     except (FileNotFoundError, OSError) as exc:
         return 127, "", str(exc)
+
+    deadline = time.monotonic() + timeout
+    stdout, stderr = bytearray(), bytearray()
+    with proc, selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ, stdout)
+        selector.register(proc.stderr, selectors.EVENT_READ, stderr)
+        try:
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                for key, _ in selector.select(remaining):
+                    buf = key.data
+                    room = max_output_bytes - len(buf)
+                    chunk = os.read(key.fd, min(16384, room + 1))
+                    if not chunk:
+                        selector.unregister(key.fd)
+                    elif len(chunk) > room:
+                        proc.kill()
+                        return 125, "", "output limit exceeded"[:max_output_bytes]
+                    else:
+                        buf.extend(chunk)
+            rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rc = 124
+    return rc, stdout.decode(errors="replace"), stderr.decode(errors="replace")
 
 
 def _default_read_file(path: Path) -> str:
@@ -137,7 +169,7 @@ def parse_proc_net_dev(text: str) -> dict[str, dict[str, int]]:
 def compute_byte_rates(
     prev_counters: dict[str, dict[str, Any]] | None,
     curr_counters: dict[str, dict[str, int]],
-    now_epoch: float,
+    now_ts: float,
 ) -> dict[str, dict[str, float]]:
     """Compute honest byte rates in bytes/sec (never Mbit/s) from counter deltas."""
     if not prev_counters:
@@ -147,10 +179,12 @@ def compute_byte_rates(
         prev = prev_counters.get(iface)
         if not isinstance(prev, dict):
             continue
-        prev_ts = prev.get("ts_epoch")
+        prev_ts = prev.get("ts_mono")
+        if prev_ts is None:
+            prev_ts = prev.get("ts_epoch")
         if prev_ts is None:
             continue
-        dt = float(now_epoch) - float(prev_ts)
+        dt = float(now_ts) - float(prev_ts)
         if dt <= 0:
             continue
         prev_rx = prev.get("rx_bytes")
@@ -159,7 +193,6 @@ def compute_byte_rates(
             continue
         rx_delta = int(cur["rx_bytes"]) - int(prev_rx)
         tx_delta = int(cur["tx_bytes"]) - int(prev_tx)
-        # Guard against counter wrap / interface reset
         if rx_delta < 0 or tx_delta < 0:
             continue
         rates[iface] = {
@@ -192,11 +225,7 @@ def parse_default_route(route_json: str) -> dict[str, str | None]:
 
 
 def parse_sysfs_speed_mbit(raw: str | None) -> float | None:
-    """Parse ``/sys/class/net/<iface>/speed`` into positive Mbit/s or None.
-
-    Linux returns ``-1`` (or EOPNOTSUPP) for downed/wireless/virtual NICs;
-    negative or zero speeds are never reported as real negotiated link speeds.
-    """
+    """Parse ``/sys/class/net/<iface>/speed`` into positive Mbit/s or None."""
     s = (raw or "").strip()
     if not s:
         return None
@@ -225,10 +254,11 @@ def parse_ip_link_and_addr(
 
     Returns ``(observations, next_counters, route_info)``.
     Strictly separates ``link_speed_mbit`` (Mbit/s) from ``rx_bytes_per_sec`` /
-    ``tx_bytes_per_sec`` (bytes/s).
+    ``tx_bytes_per_sec`` (bytes/s), and separates Linux ``temporary`` from
+    ``mngtmpaddr`` (template address flag).
     """
     ts = observed_at or utc_now_iso()
-    epoch = time.time() if now_epoch is None else float(now_epoch)
+    sample_ts = time.monotonic() if now_epoch is None else float(now_epoch)
     try:
         links = json.loads(link_json or "[]")
     except (ValueError, TypeError):
@@ -259,7 +289,10 @@ def parse_ip_link_and_addr(
                         "family": nip.family,
                         "prefixLen": ai.get("prefixlen"),
                         "scope": nip.scope,
-                        "temporary": bool(ai.get("temporary") or ai.get("mngtmpaddr")),
+                        # Strictly separate RFC 4941 temporary privacy addresses from
+                        # Linux's mngtmpaddr template flag!
+                        "temporary": bool(ai.get("temporary")),
+                        "mngtmpaddr": bool(ai.get("mngtmpaddr")),
                         "validLifeTime": ai.get("valid_life_time"),
                         "preferredLifeTime": ai.get("preferred_life_time"),
                     }
@@ -267,12 +300,12 @@ def parse_ip_link_and_addr(
             addr_by_ifname[ifname] = parsed_addrs
 
     counters = parse_proc_net_dev(proc_net_dev)
-    rates = compute_byte_rates(prev_counters, counters, epoch)
+    rates = compute_byte_rates(prev_counters, counters, sample_ts)
     next_counters: dict[str, dict[str, Any]] = {
         iface: {
             "rx_bytes": vals["rx_bytes"],
             "tx_bytes": vals["tx_bytes"],
-            "ts_epoch": epoch,
+            "ts_mono": sample_ts,
         }
         for iface, vals in counters.items()
     }
@@ -338,13 +371,7 @@ def parse_ip_neigh(
     source_id: str = "local:network",
     observed_at: str = "",
 ) -> list[NeighborObservation]:
-    """Parse ``ip -j neigh`` handling JSON list ``state`` values accurately.
-
-    - Preserves ``STALE``, ``DELAY``, ``PROBE``, ``REACHABLE``, ``PERMANENT``,
-      ``FAILED``, ``INCOMPLETE`` as an uppercase tuple of state strings.
-    - Excludes virtual interfaces (unless ``include_virtual=True``) and
-      non-LAN-eligible addresses (link-local, multicast, loopback, unspecified).
-    """
+    """Parse ``ip -j neigh`` handling JSON list ``state`` values accurately."""
     ts = observed_at or utc_now_iso()
     ptrs = ptr_map or {}
     gw_norm = normalize_ip(gateway_ip).ip if gateway_ip and normalize_ip(gateway_ip) else None
@@ -395,11 +422,7 @@ def parse_etc_hosts(
     source_id: str = "local:dns",
     observed_at: str = "",
 ) -> list[DnsRecordObservation]:
-    """Parse ``/etc/hosts`` into ``hosts_file`` DNS records.
-
-    Skips loopback, link-local, multicast, unspecified addresses, and synthetic
-    names (``localhost``, ``ip6-localhost``, ``_gateway``, etc.).
-    """
+    """Parse ``/etc/hosts`` into ``hosts_file`` DNS records."""
     ts = observed_at or utc_now_iso()
     records: list[DnsRecordObservation] = []
     seen: set[tuple[str, str, str]] = set()
@@ -471,6 +494,28 @@ def _parse_mdns_flag(val: Any) -> bool | None:
     return None
 
 
+def _parse_search_domains(raw_domains: Any) -> tuple[str, ...]:
+    """Parse systemd searchDomains in both dict-form (systemd >=250) and string-form."""
+    out: list[str] = []
+    if not isinstance(raw_domains, list):
+        return ()
+    for item in raw_domains:
+        if isinstance(item, dict):
+            if item.get("routeOnly"):
+                continue
+            raw_name = item.get("name")
+        elif isinstance(item, str):
+            if item.startswith("~"):
+                continue
+            raw_name = item
+        else:
+            continue
+        dom = normalize_fqdn(raw_name)
+        if dom and dom not in out:
+            out.append(dom)
+    return tuple(out)
+
+
 def parse_resolvectl_status(
     json_text: str,
     *,
@@ -478,7 +523,13 @@ def parse_resolvectl_status(
     source_id: str = "local:dns",
     observed_at: str = "",
 ) -> list[ResolverStatusObservation]:
-    """Parse ``resolvectl status --json=short`` into active ResolverStatus items."""
+    """Parse ``resolvectl status --json=short`` into active ResolverStatus items.
+
+    Preserves distinct ``(address, port, scope)`` endpoints, parses both dict
+    and string-form ``searchDomains``, reads global ``servers``, and includes
+    ``fallbackServers`` (with ``scope='fallback'``) when no link or global
+    servers are configured.
+    """
     ts = observed_at or utc_now_iso()
     try:
         data = json.loads(json_text or "[]")
@@ -488,16 +539,91 @@ def parse_resolvectl_status(
         return []
 
     global_mdns: bool | None = None
-    resolvers_by_addr: dict[str, ResolverStatusObservation] = {}
-    order: list[str] = []
+    global_search: tuple[str, ...] = ()
+    global_servers: list[dict[str, Any]] = []
+    global_current = None
+    fallback_servers: list[dict[str, Any]] = []
+
+    resolvers_by_key: dict[tuple[str, int, str, str | None], ResolverStatusObservation] = {}
+    order: list[tuple[str, int, str, str | None]] = []
+
+    def endpoint(srv):
+        try:
+            return _extract_server_ip(srv), int(srv.get("port") or 53)
+        except (ValueError, TypeError):
+            return None, None
+
+    def _add_resolver(
+        srv: dict[str, Any],
+        *,
+        ifname: str | None,
+        scope: str,
+        is_current: bool,
+        search_domains: tuple[str, ...],
+        mdns_enabled: bool | None,
+    ) -> None:
+        ip, port = endpoint(srv)
+        if not ip or not 1 <= port <= 65535:
+            return
+        accessible = srv.get("accessible")
+        if accessible is not None:
+            accessible = bool(accessible)
+        srv_name = normalize_fqdn(srv.get("name")) if srv.get("name") else None
+        status = "ok" if accessible is not False else "unreachable"
+        key = (ip, port, scope, ifname)
+        rid = f"resolver:{ip}:{port}:{scope}" + (f":{ifname}" if ifname else "")
+
+        existing = resolvers_by_key.get(key)
+        if existing is None:
+            order.append(key)
+            resolvers_by_key[key] = ResolverStatusObservation(
+                resolver_id=rid,
+                address=ip,
+                source_id=source_id,
+                observed_at=ts,
+                name=srv_name,
+                port=port,
+                interface=ifname,
+                scope=scope,
+                is_current=is_current,
+                accessible=accessible,
+                status=status,
+                search_domains=search_domains,
+                mdns_enabled=mdns_enabled,
+                provenance="observed",
+            )
+        else:
+            merged_domains = tuple(dict.fromkeys((*existing.search_domains, *search_domains)))
+            resolvers_by_key[key] = ResolverStatusObservation(
+                resolver_id=existing.resolver_id,
+                address=ip,
+                source_id=source_id,
+                observed_at=ts,
+                name=existing.name or srv_name,
+                port=port,
+                interface=existing.interface or ifname,
+                scope=scope,
+                is_current=existing.is_current or is_current,
+                accessible=True if (existing.accessible or accessible) else accessible,
+                status="ok" if (existing.status == "ok" or status == "ok") else status,
+                search_domains=merged_domains,
+                mdns_enabled=existing.mdns_enabled if existing.mdns_enabled is not None else mdns_enabled,
+                provenance="observed",
+            )
 
     for item in data:
         if not isinstance(item, dict):
             continue
         ifname = sanitize_plain_text(item.get("ifname"))
         if not ifname:
-            # Global object
             global_mdns = _parse_mdns_flag(item.get("mDNS"))
+            global_search = _parse_search_domains(item.get("searchDomains"))
+            cur_g = item.get("currentServer") if isinstance(item.get("currentServer"), dict) else None
+            global_current = endpoint(cur_g) if cur_g else None
+            global_servers = [s for s in (item.get("servers") or []) if isinstance(s, dict)]
+            if cur_g and not any(endpoint(s) == global_current for s in global_servers):
+                global_servers.insert(0, cur_g)
+            fallback_servers = [s for s in (item.get("fallbackServers") or []) if isinstance(s, dict)]
             continue
         if not include_virtual and is_virtual_interface(ifname):
             continue
@@ -505,70 +631,49 @@ def parse_resolvectl_status(
         link_mdns = _parse_mdns_flag(item.get("mDNS"))
         if link_mdns is None:
             link_mdns = global_mdns
-
-        search_domains = tuple(
-            dom
-            for d in (item.get("searchDomains") or [])
-            if isinstance(d, dict) and (dom := normalize_fqdn(d.get("name"))) is not None
-        )
+        search_domains = _parse_search_domains(item.get("searchDomains"))
 
         current_obj = item.get("currentServer") if isinstance(item.get("currentServer"), dict) else None
-        current_ip = _extract_server_ip(current_obj) if current_obj else None
+        current = endpoint(current_obj) if current_obj else None
 
         servers = [s for s in (item.get("servers") or []) if isinstance(s, dict)]
-        if current_obj and current_ip and not any(_extract_server_ip(s) == current_ip for s in servers):
+        if current_obj and not any(endpoint(s) == current for s in servers):
             servers.insert(0, current_obj)
 
         for srv in servers:
-            ip = _extract_server_ip(srv)
-            if not ip:
-                continue
-            port = int(srv.get("port") or 53)
-            accessible = srv.get("accessible")
-            if accessible is not None:
-                accessible = bool(accessible)
-            is_current = current_ip == ip
-            srv_name = normalize_fqdn(srv.get("name")) if srv.get("name") else None
-            status = "ok" if accessible is not False else "unreachable"
+            _add_resolver(
+                srv,
+                ifname=ifname,
+                scope="link",
+                is_current=(current == endpoint(srv)),
+                search_domains=search_domains,
+                mdns_enabled=link_mdns,
+            )
 
-            existing = resolvers_by_addr.get(ip)
-            if existing is None:
-                order.append(ip)
-                resolvers_by_addr[ip] = ResolverStatusObservation(
-                    resolver_id=f"resolver:{ip}",
-                    address=ip,
-                    source_id=source_id,
-                    observed_at=ts,
-                    name=srv_name,
-                    port=port,
-                    interface=ifname,
-                    is_current=is_current,
-                    accessible=accessible,
-                    status=status,
-                    search_domains=search_domains,
-                    mdns_enabled=link_mdns,
-                    provenance="observed",
-                )
-            else:
-                # Merge flags if same resolver appears on multiple links
-                merged_domains = tuple(dict.fromkeys((*existing.search_domains, *search_domains)))
-                resolvers_by_addr[ip] = ResolverStatusObservation(
-                    resolver_id=existing.resolver_id,
-                    address=ip,
-                    source_id=source_id,
-                    observed_at=ts,
-                    name=existing.name or srv_name,
-                    port=existing.port,
-                    interface=existing.interface or ifname,
-                    is_current=existing.is_current or is_current,
-                    accessible=True if (existing.accessible or accessible) else accessible,
-                    status="ok" if (existing.status == "ok" or status == "ok") else status,
-                    search_domains=merged_domains,
-                    mdns_enabled=existing.mdns_enabled if existing.mdns_enabled is not None else link_mdns,
-                    provenance="observed",
-                )
+    # Add global configured servers if present
+    for srv in global_servers:
+        _add_resolver(
+            srv,
+            ifname=None,
+            scope="global",
+            is_current=(global_current == endpoint(srv)),
+            search_domains=global_search,
+            mdns_enabled=global_mdns,
+        )
 
-    return [resolvers_by_addr[ip] for ip in order]
+    # Only fall back to fallbackServers when no link or global servers exist
+    if not order and fallback_servers:
+        for srv in fallback_servers:
+            _add_resolver(
+                srv,
+                ifname=None,
+                scope="fallback",
+                is_current=False,
+                search_domains=global_search,
+                mdns_enabled=global_mdns,
+            )
+
+    return [resolvers_by_key[key] for key in order]
 
 
 def parse_resolv_conf(
@@ -600,7 +705,6 @@ def parse_resolv_conf(
                 if dom and dom not in search_domains:
                     search_domains.append(dom)
 
-    # Prefer non-stub resolvers when both stub (127.0.0.53) and LAN resolvers appear
     non_stub = [ip for ip in nameservers if not ip.startswith("127.") and ip != "::1"]
     chosen = non_stub if non_stub else nameservers
 
@@ -611,6 +715,7 @@ def parse_resolv_conf(
             source_id=source_id,
             observed_at=ts,
             port=53,
+            scope="global",
             is_current=(idx == 0),
             accessible=None,
             status="ok",
@@ -620,6 +725,36 @@ def parse_resolv_conf(
         )
         for idx, ip in enumerate(chosen)
     ]
+
+
+def split_avahi_fields(line: str, max_splits: int = 9) -> list[str]:
+    """Split an ``avahi-browse -p`` line on unescaped ``;`` delimiters only.
+
+    Preserves ``\\;``, ``\\\\``, ``\\.``, and ``\\DDD`` intact inside fields so
+    names such as ``My\\;Phone`` are never corrupted into shifted columns.
+    """
+    fields: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(line)
+    splits = 0
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n and splits < max_splits:
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
+            continue
+        if ch == ";" and splits < max_splits:
+            fields.append("".join(buf))
+            buf = []
+            splits += 1
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    fields.append("".join(buf))
+    return fields
 
 
 def parse_avahi_txt(raw_txt: str) -> dict[str, str]:
@@ -646,24 +781,25 @@ def parse_avahi_browse(
     source_id: str = "local:network",
     observed_at: str = "",
 ) -> list[MdnsObservation]:
-    """Parse ``avahi-browse -artp`` / ``-artpk`` output.
+    """Parse ``avahi-browse -artp`` / ``-artpk`` / ``-artpkc`` output.
 
     Rules enforced:
       - Consumes ONLY ``=`` (resolved) lines; ignores ``+`` and ``-`` lines.
+      - Splits fields using escape-aware ``split_avahi_fields`` (honoring ``\\;``).
       - Full Avahi ``\\DDD`` unescaping on instance names, host targets, and TXT.
       - Deduplicates IPv4/IPv6 and multi-interface records per
-        ``(service_type, instance_name, host_target)``, merging valid LAN/overlay
-        addresses and TXT key/value metadata.
+        ``(service_type, instance_name, host_target)`` while keeping distinct
+        IPv4 hosts isolated when no MAC corroborates merging.
       - Excludes virtual interfaces and link-local/multicast/loopback addresses.
     """
     ts = observed_at or utc_now_iso()
-    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
-    order: list[tuple[str, str, str]] = []
+    grouped: dict[tuple, dict[str, Any]] = {}
+    order: list[tuple] = []
 
     for raw in (text or "").splitlines():
         if not raw.startswith("="):
             continue
-        parts = raw.split(";", 9)
+        parts = split_avahi_fields(raw, max_splits=9)
         if len(parts) < 9:
             continue
         _event, iface_raw, _proto, name_raw, stype_raw, domain_raw, host_raw, addr_raw, port_raw = parts[:9]
@@ -691,6 +827,7 @@ def parse_avahi_browse(
             service_type.lower(),
             instance_name.lower(),
             (host_target or "").lower(),
+            iface, port, tuple(sorted(txt.items())),
         )
         entry = grouped.get(dedupe_key)
         if entry is None:
@@ -717,7 +854,6 @@ def parse_avahi_browse(
     results: list[MdnsObservation] = []
     for key in order:
         item = grouped[key]
-        # Order IPv4 before IPv6 deterministically
         sorted_addrs = tuple(
             sorted(
                 item["addresses"],
@@ -759,11 +895,14 @@ def parse_avahi_browse(
 
 
 # ---------------------------------------------------------------------------
-# Fast PTR lookup (NSS-respecting, filtered)
+# Deadline-bounded parallel PTR lookup (NO process-global socket timeout!)
 # ---------------------------------------------------------------------------
 
 
-def reverse_dns_one(ip: str, resolver: Callable[[str], tuple[str, list[str], list[str]]] = socket.gethostbyaddr) -> str | None:
+def reverse_dns_one(
+    ip: str,
+    resolver: Callable[[str], tuple[str, list[str], list[str]]] = socket.gethostbyaddr,
+) -> str | None:
     """Resolve one IP via PTR, rejecting synthetic and ISP reverse names."""
     try:
         raw_name = resolver(str(ip))[0]
@@ -785,18 +924,24 @@ def reverse_dns_batch(
     resolver: Callable[[str], tuple[str, list[str], list[str]]] = socket.gethostbyaddr,
     timeout_s: float = PTR_TIMEOUT_S,
 ) -> dict[str, str]:
-    """Resolve PTR records for a bounded list of LAN neighbor IPs in parallel."""
+    """Resolve PTR records with a real wall-clock deadline and drop stragglers.
+
+    Does NOT mutate process-global ``socket.setdefaulttimeout`` (which does not
+    bound glibc NSS ``gethostbyaddr`` anyway).
+    """
     unique = list(dict.fromkeys(ip for ip in ips if ip))
-    if not unique:
+    if not unique or timeout_s <= 0:
         return {}
-    prev_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(timeout_s)
-    try:
-        with ThreadPoolExecutor(max_workers=min(PTR_MAX_WORKERS, len(unique))) as pool:
-            names = list(pool.map(lambda addr: reverse_dns_one(addr, resolver), unique))
-    finally:
-        socket.setdefaulttimeout(prev_timeout)
-    return {ip: name for ip, name in zip(unique, names) if name}
+    futures = run_with_deadline(
+        lambda ip: reverse_dns_one(ip, resolver), unique, PTR_MAX_WORKERS, timeout_s
+    )
+    out = {}
+    for ip, future in zip(unique, futures):
+        if future.done() and not future.cancelled() and not future.exception():
+            name = future.result()
+            if name:
+                out[ip] = name
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -804,21 +949,20 @@ def reverse_dns_batch(
 # ---------------------------------------------------------------------------
 
 
-def ping_once(host: str, *, run: CommandRunner = _default_run, timeout_s: float = PING_TIMEOUT_S) -> tuple[str, float | None, int | None]:
-    """Single-packet ICMP probe returning ``(status, rtt_ms, ttl)``.
-
-    ``status`` is:
-      - ``"up"``: ICMP echo reply received
-      - ``"unknown"``: DNS name did not resolve or ping binary unavailable
-      - ``"inconclusive"``: packet sent, no ICMP reply (NEVER means offline!)
-    """
+def ping_once(
+    host: str,
+    *,
+    run: CommandRunner = _default_run,
+    timeout_s: float = PING_TIMEOUT_S,
+) -> tuple[str, float | None, int | None]:
+    """Single-packet ICMP probe returning ``(status, rtt_ms, ttl)``."""
     target = sanitize_plain_text(host)
     if not target:
         return "unknown", None, None
-    rc, stdout, stderr = run(["ping", "-c", "1", "-W", "1", target], timeout_s + 1.0)
+    rc, stdout, stderr = run(["ping", "-c", "1", "-W", "1", "--", target], timeout_s + 1.0)
     combined = stdout + "\n" + stderr
     low = combined.lower()
-    if rc == 127 or any(
+    if rc in (124, 125, 127) or any(
         msg in low
         for msg in (
             "name or service not known",
@@ -870,6 +1014,7 @@ def ping_host_with_fallback(
     if not used_target:
         return {
             "target": None,
+            "originalHost": primary or None,
             "usedFallback": False,
             "status": "unresolved",
             "reachable": None,
@@ -889,6 +1034,7 @@ def ping_host_with_fallback(
     if status == "up":
         return {
             "target": used_target,
+            "originalHost": primary or None,
             "usedFallback": used_fallback,
             "status": "reachable",
             "reachable": True,
@@ -899,6 +1045,7 @@ def ping_host_with_fallback(
     if status == "unknown":
         return {
             "target": used_target,
+            "originalHost": primary or None,
             "usedFallback": used_fallback,
             "status": "unresolved",
             "reachable": None,
@@ -906,9 +1053,9 @@ def ping_host_with_fallback(
             "ttl": None,
             "presenceSignal": "icmp_timeout",
         }
-    # Timeout / filtered ("down" or "inconclusive" from pinger) is NEVER offline!
     return {
         "target": used_target,
+        "originalHost": primary or None,
         "usedFallback": used_fallback,
         "status": "inconclusive",
         "reachable": None,
@@ -952,9 +1099,10 @@ class LocalNetworkProvider(NetworkProvider):
         read_file: FileReader = _default_read_file,
         sys_net_root: Path = Path("/sys/class/net"),
         hostname_fn: Callable[[], str] = socket.gethostname,
-        ptr_lookup_fn: Callable[[list[str]], dict[str, str]] | None = reverse_dns_batch,
+        ptr_lookup_fn: Callable[..., dict[str, str]] | None = reverse_dns_batch,
         include_mdns: bool = True,
         prev_counters: dict[str, dict[str, Any]] | None = None,
+        max_duration_s: float = COLLECTION_DEADLINE_S,
     ) -> None:
         self._run = run
         self._read_file = read_file
@@ -963,6 +1111,7 @@ class LocalNetworkProvider(NetworkProvider):
         self._ptr_lookup_fn = ptr_lookup_fn
         self._include_mdns = include_mdns
         self._prev_counters: dict[str, dict[str, Any]] | None = prev_counters
+        self._max_duration_s = float(max_duration_s)
         self.last_counters: dict[str, dict[str, Any]] = {}
 
     @property
@@ -989,17 +1138,19 @@ class LocalNetworkProvider(NetworkProvider):
 
     def collect(self) -> ObservationBatch:
         started_at = utc_now_iso()
-        now_epoch = time.time()
+        deadline = time.monotonic() + self._max_duration_s
         errors: list[str] = []
 
-        # Run independent local commands concurrently to keep fast pass <= 3s.
+        cmd_budget = min(CMD_TIMEOUT_S, max(0.2, deadline - time.monotonic()))
+        avahi_budget = min(AVAHI_TIMEOUT_S, max(0.2, deadline - time.monotonic()))
+
         with ThreadPoolExecutor(max_workers=5) as pool:
-            link_f = pool.submit(self._run, ["ip", "-j", "link"], CMD_TIMEOUT_S)
-            addr_f = pool.submit(self._run, ["ip", "-j", "addr"], CMD_TIMEOUT_S)
-            route_f = pool.submit(self._run, ["ip", "-j", "route", "show", "default"], CMD_TIMEOUT_S)
-            neigh_f = pool.submit(self._run, ["ip", "-j", "neigh"], CMD_TIMEOUT_S)
+            link_f = pool.submit(self._run, ["ip", "-j", "link"], cmd_budget)
+            addr_f = pool.submit(self._run, ["ip", "-j", "addr"], cmd_budget)
+            route_f = pool.submit(self._run, ["ip", "-j", "route", "show", "default"], cmd_budget)
+            neigh_f = pool.submit(self._run, ["ip", "-j", "neigh"], cmd_budget)
             avahi_f = (
-                pool.submit(self._run, ["avahi-browse", "-artpkc"], AVAHI_TIMEOUT_S)
+                pool.submit(self._run, ["avahi-browse", "-artpkc"], avahi_budget)
                 if self._include_mdns
                 else None
             )
@@ -1017,7 +1168,9 @@ class LocalNetworkProvider(NetworkProvider):
         if neigh_rc != 0:
             errors.append(f"ip neigh: {neigh_err.strip() or f'exit {neigh_rc}'}")
 
+        # Timestamp right at counter read using monotonic clock to avoid sampling skew.
         proc_net_dev = self._read_file(Path("/proc/net/dev"))
+        counter_ts_mono = time.monotonic()
         speeds, wireless = _read_sysfs_net_metadata(self._sys_net_root)
         hostname = sanitize_plain_text(self._hostname_fn())
 
@@ -1030,7 +1183,7 @@ class LocalNetworkProvider(NetworkProvider):
             speeds_mbit=speeds,
             wireless_ifaces=wireless,
             prev_counters=self._prev_counters,
-            now_epoch=now_epoch,
+            now_epoch=counter_ts_mono,
             hostname=hostname,
             source_id=self.source_id,
             observed_at=observed_at,
@@ -1038,7 +1191,6 @@ class LocalNetworkProvider(NetworkProvider):
         self._prev_counters = next_counters
         self.last_counters = next_counters
 
-        # Parse neighbors first without PTR, then batch PTR only for valid LAN IPs.
         raw_neighbors = parse_ip_neigh(
             neigh_out,
             gateway_ip=route_info.get("gateway"),
@@ -1046,10 +1198,16 @@ class LocalNetworkProvider(NetworkProvider):
             observed_at=observed_at,
         )
         ptr_map: dict[str, str] = {}
-        if self._ptr_lookup_fn is not None and raw_neighbors:
-            neighbor_ips = [n.ip for n in raw_neighbors if n.mac or "REACHABLE" in n.states or "STALE" in n.states]
+        remaining_for_ptr = min(PTR_TIMEOUT_S, max(0.0, deadline - time.monotonic()))
+        if self._ptr_lookup_fn is not None and raw_neighbors and remaining_for_ptr > 0.05:
+            neighbor_ips = [
+                n.ip for n in raw_neighbors if n.mac or "REACHABLE" in n.states or "STALE" in n.states
+            ]
             try:
-                ptr_map = self._ptr_lookup_fn(neighbor_ips)
+                if self._ptr_lookup_fn is reverse_dns_batch:
+                    ptr_map = reverse_dns_batch(neighbor_ips, timeout_s=remaining_for_ptr)
+                else:
+                    ptr_map = self._ptr_lookup_fn(neighbor_ips)
             except Exception:
                 ptr_map = {}
 
@@ -1110,7 +1268,7 @@ class LocalDnsProvider(DnsProvider):
         read_file: FileReader = _default_read_file,
         hosts_path: Path = Path("/etc/hosts"),
         resolv_conf_path: Path = Path("/etc/resolv.conf"),
-        ptr_lookup_fn: Callable[[list[str]], dict[str, str]] | None = reverse_dns_batch,
+        ptr_lookup_fn: Callable[..., dict[str, str]] | None = reverse_dns_batch,
     ) -> None:
         self._run = run
         self._read_file = read_file
@@ -1166,7 +1324,10 @@ class LocalDnsProvider(DnsProvider):
             unnamed_ips = [r.address for r in resolvers if not r.name]
             if unnamed_ips:
                 try:
-                    ptr_map = self._ptr_lookup_fn(unnamed_ips)
+                    if self._ptr_lookup_fn is reverse_dns_batch:
+                        ptr_map = reverse_dns_batch(unnamed_ips, timeout_s=min(0.6, PTR_TIMEOUT_S))
+                    else:
+                        ptr_map = self._ptr_lookup_fn(unnamed_ips)
                 except Exception:
                     ptr_map = {}
                 if ptr_map:
@@ -1184,6 +1345,7 @@ class LocalDnsProvider(DnsProvider):
                                     name=short,
                                     port=r.port,
                                     interface=r.interface,
+                                    scope=r.scope,
                                     is_current=r.is_current,
                                     accessible=r.accessible,
                                     status=r.status,

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import re
 import socket
-import subprocess
 import sys
 import time
 import urllib.error
@@ -62,6 +60,8 @@ from telemetry_lib import (
     tcp_timing,
 )
 
+from collectors.local_net import ping_once
+
 HERE = Path(__file__).resolve().parent
 PING_TIMEOUT_S = 1.5
 HTTP_TIMEOUT_S = 2.0
@@ -83,37 +83,8 @@ def ping_host(host: str) -> tuple[str, float | None, int | None]:
     The TTL is free here (it is in the reply line we already parse) and is the
     cheapest OS family hint there is: 64 unix, 128 windows, 255 appliance.
     """
-    if not host:
-        return "unknown", None, None
-    try:
-        proc = subprocess.run(
-            ["ping", "-c", "1", "-W", "1", host],
-            capture_output=True,
-            text=True,
-            timeout=PING_TIMEOUT_S + 1.0,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return "unknown", None, None
-    out = (proc.stdout or "") + (proc.stderr or "")
-    low = out.lower()
-    if any(s in low for s in ("name or service not known", "temporary failure", "unknown host", "cannot resolve")):
-        return "unknown", None, None
-    if proc.returncode != 0:
-        return "down", None, None
-    ttl = None
-    mt = re.search(r"\bttl[=\s]*(\d{1,3})", out, re.I)
-    if mt:
-        try:
-            ttl = int(mt.group(1))
-        except ValueError:
-            ttl = None
-    m = re.search(r"time[=<]([0-9.]+)\s*ms", out, re.I)
-    if not m:
-        return "up", None, ttl
-    try:
-        return "up", float(m.group(1)), ttl
-    except ValueError:
-        return "up", None, ttl
+    status, rtt, ttl = ping_once(host, timeout_s=PING_TIMEOUT_S)
+    return ("down" if status == "inconclusive" else status), rtt, ttl
 
 
 def check_tcp(host: str, port: int) -> str:
@@ -151,28 +122,39 @@ def check_http(url: str) -> str:
         return "down"
 
 
+def probe_auto_machine_ping(row: dict, fallback_ip: str | None, *, pinger=None) -> dict:
+    """Ping a discovered machine, falling back to its known IP on DNS miss.
+
+    Preserves the original hostname in ``row["host"]`` and stores the fallback
+    probe target separately in ``row["probe_target"]``. Never marks an
+    unanswered fallback IP ping as ``down`` after a DNS miss (stays ``unknown``
+    unless reachable) so ICMP-filtering hosts are not flagged offline.
+    """
+    pinger = pinger or ping_host
+    primary_target = str(row.get("host") or fallback_ip or "")
+    ip_target = str(fallback_ip or "")
+    status, rtt, ttl = pinger(primary_target)
+    if status == "unknown" and ip_target and ip_target != primary_target:
+        alt_status, alt_rtt, alt_ttl = pinger(ip_target)
+        row["probe_target"] = ip_target
+        if alt_status == "up":
+            status, rtt, ttl = alt_status, alt_rtt, alt_ttl
+        # If alt_status is "down" or "unknown", keep "unknown" (inconclusive, not down).
+    row.update(status=status, rtt_ms=rtt)
+    if ttl is not None:
+        row["ttl"] = ttl
+    return row
+
+
 def probe_rtt_node(node: dict) -> dict:
     host, _port, _url = probe_target(node)
     host = host or ""
-    status, rtt, ttl = ping_host(host)
-    if status == "unknown":
-        # The dns name did not resolve. We stored an address for exactly this
-        # case, so use it rather than reporting a box we can reach as unknown.
-        fallback = probe_fallback_host(node)
-        if fallback:
-            alt_status, alt_rtt, alt_ttl = ping_host(fallback)
-            if alt_status != "unknown":
-                host, status, rtt, ttl = fallback, alt_status, alt_rtt, alt_ttl
     row = {
         "id": str(node.get("id") or host),
         "label": str(node.get("label") or node.get("id") or host),
         "host": host,
-        "status": status,
-        "rtt_ms": rtt,
     }
-    if ttl is not None:
-        row["ttl"] = ttl
-    return row
+    return probe_auto_machine_ping(row, probe_fallback_host(node))
 
 
 # How long to leave a discovered machine alone after it refuses a telemetry hop.
@@ -608,20 +590,10 @@ def _run_probe_locked(*, write_stdout: bool = True, discover: bool = True) -> di
 
         if str(cand.get("type") or "") == "machine":
             # A box you can log into earns a place on the map without being
-            # curated first. If its DNS/mDNS hostname fails to resolve, fall
-            # back to the known IP address rather than reporting unknown.
-            primary_target = row["host"] or str(cand.get("ip") or "")
-            fallback_ip = str(cand.get("ip") or "")
-            status, rtt, ttl = ping_host(primary_target)
-            if status == "unknown" and fallback_ip and fallback_ip != primary_target:
-                alt_status, alt_rtt, alt_ttl = ping_host(fallback_ip)
-                if alt_status != "unknown":
-                    row["host"] = fallback_ip
-                    status, rtt, ttl = alt_status, alt_rtt, alt_ttl
-            row.update(status=status, rtt_ms=rtt)
-            if ttl is not None:
-                row["ttl"] = ttl
-            row["os"] = identify(ttl=ttl, services=row["services"])
+            # curated first. Preserves original hostname and stays honest on
+            # ICMP silence when falling back to IP after a DNS miss.
+            probe_auto_machine_ping(row, cand.get("ip"))
+            row["os"] = identify(ttl=row.get("ttl"), services=row["services"])
             auto_rows.append(row)
         else:
             # Speakers, TVs and phones are real and are listed, but they do not

@@ -1236,15 +1236,104 @@ def collect_zero_config_snapshot(
     )
 
 
+def collect_configured_snapshot(
+    *,
+    registry: ProviderRegistry | None = None,
+    sources_path: Path | None = None,
+    auto_detect: bool = True,
+    revision: int = 1,
+    user_aliases: dict[str, str] | None = None,
+    timeout_s: float = COLLECTION_DEADLINE_S,
+    previous_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run passive local + configured read-only providers and return Snapshot v3.
+
+    Computes cross-resolver DNS diffs via ``collectors.dns_health.compute_dns_diffs``
+    whenever multiple DNS resolvers/records are present.
+    """
+    from collectors.config import build_configured_registry
+    from collectors.dns_health import compute_dns_diffs
+
+    t0 = time.monotonic()
+    reg = (
+        registry
+        if registry is not None
+        else build_configured_registry(sources_path=sources_path, auto_detect=auto_detect)
+    )
+    batches = reg.collect_all(timeout_s=timeout_s)
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    prelim = build_snapshot_v3(
+        batches,
+        revision=revision,
+        previous_snapshot=previous_snapshot,
+        duration_ms=duration_ms,
+        user_aliases=user_aliases,
+    )
+    if prelim["records"] and len(prelim["resolvers"]) >= 2:
+        try:
+            report = compute_dns_diffs(
+                prelim["records"],
+                prelim["resolvers"],
+                prelim["hosts"],
+                batches,
+                observed_at=prelim["meta"]["collectedAt"],
+            )
+            if report.diffs or report.incidents:
+                return build_snapshot_v3(
+                    batches,
+                    revision=revision,
+                    previous_snapshot=previous_snapshot,
+                    duration_ms=duration_ms,
+                    user_aliases=user_aliases,
+                    dns_diffs=report.diffs,
+                    incidents=report.incidents,
+                )
+        except Exception:
+            pass
+    return prelim
+
+
+def collect_and_write_v3(
+    *,
+    sources_path: Path | None = None,
+    auto_detect: bool = True,
+    out_path: Path | None = None,
+    indent: int | None = 2,
+) -> dict[str, Any]:
+    """Collect configured Snapshot v3, increment revision, and atomically persist it."""
+    previous = None
+    target = Path(out_path) if out_path is not None else default_snapshot_v3_path()
+    try:
+        prior = json.loads(target.read_text(encoding="utf-8"))
+        if not validate_snapshot_v3(prior):
+            previous = prior
+    except (OSError, ValueError):
+        pass
+    revision = previous["meta"]["revision"] + 1 if previous else 1
+    snapshot = collect_configured_snapshot(
+        sources_path=sources_path,
+        auto_detect=auto_detect,
+        previous_snapshot=previous,
+        revision=revision,
+    )
+    write_snapshot_v3(snapshot, target, indent=indent)
+    return snapshot
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python3 -m collectors.snapshot",
-        description="Lanarchy 1.0 zero-config read-only Snapshot v3 collector.",
+        description="Lanarchy 1.0 read-only Snapshot v3 collector.",
+    )
+    parser.add_argument(
+        "--zero-config",
+        action="store_true",
+        help="Run only zero-config passive local providers (ignore sources.json and auto-detected connectors).",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Collect live zero-config Snapshot v3 and print JSON to stdout without writing state.",
+        help="Collect live Snapshot v3 and print JSON to stdout without writing state.",
     )
     parser.add_argument(
         "--write",
@@ -1276,7 +1365,10 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError):
             pass
     revision = previous["meta"]["revision"] + 1 if previous else 1
-    snapshot = collect_zero_config_snapshot(previous_snapshot=previous, revision=revision)
+    if args.zero_config:
+        snapshot = collect_zero_config_snapshot(previous_snapshot=previous, revision=revision)
+    else:
+        snapshot = collect_configured_snapshot(previous_snapshot=previous, revision=revision)
     indent = None if args.compact else 2
 
     target_raw = args.out if args.out is not None else args.write

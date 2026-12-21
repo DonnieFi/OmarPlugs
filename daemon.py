@@ -21,6 +21,7 @@ from plugin_paths import (
     state_dir,
 )
 from probe import run_probe
+from collectors.snapshot import collect_and_write_v3
 
 DEFAULT_INTERVAL_S = gate_lib.DEFAULT_INTERVAL_S
 TICK_S = 2.0
@@ -94,6 +95,10 @@ def loop() -> int:
                 last_reason = gate["reason"]
             now = time.monotonic()
             if gate["probe"] and (last_probe == 0.0 or now - last_probe >= gate["sleep_s"]):
+                try:
+                    collect_and_write_v3()
+                except Exception as e:
+                    print(f"lanarchy daemon (v3): {type(e).__name__}: {e}", flush=True)
                 try:
                     run_probe(write_stdout=False, discover=bool(gate.get("discover", True)))
                 except Exception as e:

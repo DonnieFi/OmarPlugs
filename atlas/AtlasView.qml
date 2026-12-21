@@ -398,11 +398,12 @@ Item {
                     onInvoked: {
                         if (node.kind === "external-slot") {
                             root.navigation.setView("sources")
+                        } else if (node.band === 3) {
+                            root.expanded = !root.expanded
                         } else if (selected) {
                             root.activateSelection()
                         } else {
                             root.choose(node)
-                            if (node.band === 3) root.expanded = !root.expanded
                         }
                     }
                 }

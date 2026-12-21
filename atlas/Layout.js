@@ -1,6 +1,5 @@
-// Deterministic centered 4-band architectural layout.
-// Coordinates are logical pixels; every band is horizontally centered inside
-// the target canvas width so the diagram sits with balanced ma (breathing room).
+// Deterministic centered 4-band architectural layout (plus expandable Band 4
+// for quiet IoT / personal / unclassified devices).
 function clean(value) {
     const s = String(value || "").trim()
     return /[0-9a-f]{32}|^unix\?$|^\u2014$/i.test(s) ? "" : s
@@ -24,22 +23,23 @@ function formatRtt(ms) {
 }
 
 function layout(s, measure, words, expanded, targetWidth) {
-    const bands = [[], [], [], []], hosts = s.hosts || [], routes = s.routes || []
+    const bands = [[], [], [], [], []], hosts = s.hosts || [], routes = s.routes || []
     const rs = s.resolvers || [], records = s.records || []
     const scope = (s.meta || {}).networkScope || {}
     const gw = s.gateway || hosts.find(h => h.id === scope.gatewayHostId || h.isGateway)
     const proxies = routes.map(r => r.proxyHostId)
     const random = (s.interfaces || []).filter(i => i.randomizedMac).map(i => i.hostId)
     const hidden = {iot: 0, personal: 0, other: 0}
+    const quietHosts = []
     const w = words || {}
     const size = measure || (t => t.length * 8.2)
 
     function add(band, kind, data, title, detail, ids, metric, roleTag) {
-        const minW = kind === "resolver" ? 280 : kind === "group" ? 196 : 172
-        const h = band === 1 ? 78 : band === 3 ? 40 : 68
+        const minW = kind === "resolver" ? 280 : kind === "group" ? 210 : band === 4 ? 156 : 172
+        const h = band === 1 ? 78 : band === 3 ? 40 : band === 4 ? 58 : 68
         const metricW = metric ? size(metric) + 20 : 0
         const textW = Math.max(size(title) + metricW, size(detail))
-        const maxW = kind === "resolver" ? 480 : kind === "external-slot" ? 480 : 300
+        const maxW = kind === "resolver" ? 480 : kind === "external-slot" ? 480 : band === 4 ? 230 : 300
         const width = Math.min(maxW, Math.ceil(Math.max(minW, textW + 56)))
         bands[band].push({
             band, kind,
@@ -72,17 +72,16 @@ function layout(s, measure, words, expanded, targetWidth) {
             ["atlas-external-slot"],
             w.sourcesCta || "3 Sources →",
             w.edgeTag || "EDGE")
-        // Give the slot generous horizontal breathing room
         const slot = bands[0][0]
         slot.width = Math.max(slot.width, 460)
         slot.height = 54
     }
 
-    function host(h, role) {
+    function host(h, role, bandOverride) {
         const dns = records.filter(r => r.hostId === h.id).length
         const count = routes.filter(r => r.proxyHostId === h.id || (r.backendHostIds || []).includes(h.id)).length
         const ip = clean(h.primaryIp || h.ip)
-        const title = cleanTitle(h.displayName || h.label, ip || role || clean(h.role))
+        const title = cleanTitle(h.displayName || h.label, ip || role || clean(h.role) || "Device")
         const parts = []
         if (role) parts.push(role)
         else if (ip && ip !== title) parts.push(ip)
@@ -92,7 +91,8 @@ function layout(s, measure, words, expanded, targetWidth) {
         const rtt = formatRtt(h.rttMs || (h.presence && h.presence.rttMs))
         const tag = role === (w.gateway || "Gateway") ? "GW"
             : role === (w.proxy || "Proxy") ? "PROXY" : ""
-        add(role ? 1 : 2, "host", h, title, parts.join(" · "), [h.id], rtt, tag)
+        const targetBand = bandOverride !== undefined ? bandOverride : (role ? 1 : 2)
+        add(targetBand, "host", h, title, parts.join(" · "), [h.id], rtt, tag)
     }
 
     if (gw) host(hosts.find(h => h.id === gw.id) || gw, w.gateway || "Gateway")
@@ -107,9 +107,8 @@ function layout(s, measure, words, expanded, targetWidth) {
             "", "DNS")
     }
 
-    // Deduplicate identical (displayName, primaryIp) entries so hosts like aka
-    // discovered via two passive mechanisms don't appear twice side by side.
     const seenKeys = Object.create(null)
+    const seenQuietKeys = Object.create(null)
     for (const h of hosts) {
         if (gw && gw.id === h.id) continue
         if (proxies.includes(h.id) || h.role === "proxy") {
@@ -117,13 +116,17 @@ function layout(s, measure, words, expanded, targetWidth) {
             continue
         }
         if (rs.some(r => r.hostId === h.id)) continue
-        if (h.role === "iot" || h.role === "personal") {
-            hidden[h.role]++
-            continue
-        }
-        if (h.randomizedMac || random.includes(h.id) || !h.role || /^(unknown|unclassified|other)$/.test(h.role)
-                || !(clean(h.displayName) || h.primaryIp)) {
-            hidden.other++
+        const isQuietRole = h.role === "iot" || h.role === "personal"
+        const isUnclassified = h.randomizedMac || random.includes(h.id) || !h.role
+            || /^(unknown|unclassified|other)$/.test(h.role)
+            || !(clean(h.displayName) || h.primaryIp)
+        if (isQuietRole || isUnclassified) {
+            const qKey = (cleanTitle(h.displayName || h.label, "") + "|" + clean(h.primaryIp || h.ip) + "|" + String(h.primaryMac || "")).toLowerCase()
+            if (qKey !== "||" && seenQuietKeys[qKey]) continue
+            seenQuietKeys[qKey] = true
+            if (isQuietRole) hidden[h.role]++
+            else hidden.other++
+            quietHosts.push(h)
             continue
         }
         const key = (cleanTitle(h.displayName || h.label, "") + "|" + clean(h.primaryIp || h.ip)).toLowerCase()
@@ -137,18 +140,21 @@ function layout(s, measure, words, expanded, targetWidth) {
         const detail = expanded
             ? ["IoT " + hidden.iot, (w.personal || "Personal") + " " + hidden.personal,
                (w.other || "Other") + " " + hidden.other].join(" · ")
-            : "+"
+            : ""
         add(3, "group", {id: "atlas-tail"},
             (w.tail || "Quiet devices") + " · " + total,
-            expanded ? detail : "",
+            detail,
             ["atlas-tail"],
             expanded ? "−" : "+",
             "")
+        if (expanded) {
+            for (const qh of quietHosts) {
+                host(qh, "", 4)
+            }
+        }
     }
 
     // Pack each band into wrapped rows, then center every row horizontally.
-    // Size the logical canvas tightly to the content so Fit fills the panel
-    // instead of floating small cards inside a wide empty box.
     const gapX = 16
     const padX = 20
     const maxRowW = Math.max(960, Math.min(1360, (targetWidth && targetWidth > 0 ? targetWidth : 1120) - padX * 2))
@@ -189,7 +195,7 @@ function layout(s, measure, words, expanded, targetWidth) {
             nodes.push(n)
             x += n.width + gapX
         }
-        const gapY = r.band === 0 ? 34 : r.band === 1 ? 40 : r.band === 2 ? 28 : 18
+        const gapY = r.band === 0 ? 34 : r.band === 1 ? 40 : r.band === 2 ? 28 : r.band === 3 ? 18 : 14
         y += r.height + (rIdx < rows.length - 1 ? gapY : 16)
     }
 

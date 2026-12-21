@@ -1,40 +1,15 @@
-// Flowing curved-elbow architectural routing generator.
-// Preserves clean vertical/horizontal channel lanes (zero diagonal spaghetti)
-// while rounding every bend with quadratic Bezier curves so routes flow like
-// calm water through an architectural blueprint.
-function roundedPolyline(pts, maxRadius) {
-    if (!pts || pts.length < 2) return ""
-    // Deduplicate consecutive identical points
-    const clean = [pts[0]]
-    for (let i = 1; i < pts.length; i++) {
-        const prev = clean[clean.length - 1]
-        if (pts[i][0] !== prev[0] || pts[i][1] !== prev[1]) clean.push(pts[i])
+// Smooth cubic Bezier water-flow routing generator.
+// Leaves every parent card vertically downward and arrives vertically into
+// every child card, forming graceful flowing curves without mechanical elbows.
+function curveBetween(x1, y1, x2, y2) {
+    if (Math.abs(x1 - x2) <= 1) {
+        return "M" + x1 + " " + y1 + " L" + x2 + " " + y2
     }
-    if (clean.length < 2) return ""
-    const out = ["M" + clean[0][0] + " " + clean[0][1]]
-    for (let i = 1; i < clean.length - 1; i++) {
-        const p0 = clean[i - 1], p1 = clean[i], p2 = clean[i + 1]
-        const dx1 = p1[0] - p0[0], dy1 = p1[1] - p0[1]
-        const dx2 = p2[0] - p1[0], dy2 = p2[1] - p1[1]
-        const len1 = Math.abs(dx1) + Math.abs(dy1)
-        const len2 = Math.abs(dx2) + Math.abs(dy2)
-        // Collinear points: skip
-        if ((dx1 === 0 && dx2 === 0) || (dy1 === 0 && dy2 === 0)) continue
-        const r = Math.min(maxRadius, Math.floor(len1 / 2), Math.floor(len2 / 2))
-        if (r < 2) {
-            out.push("L" + p1[0] + " " + p1[1])
-            continue
-        }
-        const ax = p1[0] - Math.sign(dx1) * r
-        const ay = p1[1] - Math.sign(dy1) * r
-        const bx = p1[0] + Math.sign(dx2) * r
-        const by = p1[1] + Math.sign(dy2) * r
-        out.push("L" + ax + " " + ay)
-        out.push("Q" + p1[0] + " " + p1[1] + " " + bx + " " + by)
-    }
-    const last = clean[clean.length - 1]
-    out.push("L" + last[0] + " " + last[1])
-    return out.join(" ")
+    const dy = y2 - y1
+    const bend = Math.round(dy * 0.56)
+    const cy1 = y1 + bend
+    const cy2 = y2 - bend
+    return "M" + x1 + " " + y1 + " C" + x1 + " " + cy1 + " " + x2 + " " + cy2 + " " + x2 + " " + y2
 }
 
 function path(a, b) {
@@ -42,22 +17,23 @@ function path(a, b) {
     const x = Math.round(a.x + a.width / 2)
     const end = Math.round(b.x + b.width / 2)
     if (a.y === b.y) {
-        const archY = Math.max(4, a.y - 18)
-        return roundedPolyline([[x, a.y], [x, archY], [end, archY], [end, b.y]], 12)
+        // Gentle horizontal bridge connecting sibling core nodes (e.g. Gateway <-> DNS).
+        const left = a.x < b.x ? a : b
+        const right = a.x < b.x ? b : a
+        const x1 = Math.round(left.x + left.width)
+        const x2 = Math.round(right.x)
+        const y1 = Math.round(left.y + left.height / 2)
+        const y2 = Math.round(right.y + right.height / 2)
+        if (x2 > x1 + 4) {
+            const mx = Math.round((x1 + x2) / 2)
+            return "M" + x1 + " " + y1 + " C" + mx + " " + y1 + " " + mx + " " + y2 + " " + x2 + " " + y2
+        }
+        const archY = Math.max(6, a.y - 22)
+        return "M" + x + " " + a.y + " C" + x + " " + archY + " " + end + " " + archY + " " + end + " " + b.y
     }
     const start = Math.round(a.y + a.height)
     const target = Math.round(b.y)
-    if (Math.abs(x - end) <= 1) {
-        return "M" + x + " " + start + " L" + end + " " + target
-    }
-    const gap = target - start
-    if (gap > 78) {
-        const drop1 = start + 22
-        const drop2 = target - 22
-        return roundedPolyline([[x, start], [x, drop1], [16, drop1], [16, drop2], [end, drop2], [end, target]], 14)
-    }
-    const midY = Math.round(start + gap * 0.5)
-    return roundedPolyline([[x, start], [x, midY], [end, midY], [end, target]], 16)
+    return curveBetween(x, start, end, target)
 }
 
 function routes(s, nodes) {
@@ -74,6 +50,8 @@ function routes(s, nodes) {
     }
     const pair = nodes.find(n => n.kind === "resolver")
     const gateway = s.gateway || nodes.find(n => n.id === ((s.meta || {}).networkScope || {}).gatewayHostId)
+    const extSlot = nodes.find(n => n.kind === "external-slot")
+    if (extSlot && gateway) link(extSlot.id, gateway.id, "lan")
     if (gateway) for (const n of nodes)
         if (n.band === 1 || n.band === 2) link(gateway.id, n.id, "lan")
     for (const e of s.externalEndpoints || []) {

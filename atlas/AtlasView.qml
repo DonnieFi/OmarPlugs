@@ -294,14 +294,15 @@ Item {
             Shape {
                 anchors.fill: parent
                 antialiasing: true
-                preferredRendererType: Shape.CurveRenderer
+                layer.enabled: true
+                layer.samples: 4
                 // Calm curved river bed for all routes (soft emerald tint when idle).
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: root.traceId
                         ? Commons.Util.alpha(theme.rule, 0.45)
-                        : Commons.Util.alpha(theme.statusUp, 0.30)
-                    strokeWidth: 1.5 / root.zoom
+                        : Commons.Util.alpha(theme.statusUp, 0.34)
+                    strokeWidth: 1.6 / root.zoom
                     capStyle: ShapePath.RoundCap
                     joinStyle: ShapePath.RoundJoin
                     PathSvg { path: root.lines.map(l => l.path).join(" ") }
@@ -309,8 +310,8 @@ Item {
                 // Flowing luminous emerald water droplets along calm background routes.
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: root.traceId ? "transparent" : Commons.Util.alpha(theme.statusUp, 0.65)
-                    strokeWidth: 2.0 / root.zoom
+                    strokeColor: root.traceId ? "transparent" : Commons.Util.alpha(theme.statusUp, 0.72)
+                    strokeWidth: 2.2 / root.zoom
                     strokeStyle: ShapePath.DashLine
                     capStyle: ShapePath.RoundCap
                     joinStyle: ShapePath.RoundJoin
@@ -322,7 +323,7 @@ Item {
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: theme.statusUp
-                    strokeWidth: 2.6 / root.zoom
+                    strokeWidth: 2.8 / root.zoom
                     capStyle: ShapePath.RoundCap
                     joinStyle: ShapePath.RoundJoin
                     PathSvg { path: root.trace.path }
@@ -330,7 +331,7 @@ Item {
                 // Living Architectural Trace: bright flowing water highlights riding the river.
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: Commons.Util.alpha(theme.ink, 0.78)
+                    strokeColor: Commons.Util.alpha(theme.ink, 0.82)
                     strokeWidth: 2.0 / root.zoom
                     strokeStyle: ShapePath.DashLine
                     capStyle: ShapePath.RoundCap

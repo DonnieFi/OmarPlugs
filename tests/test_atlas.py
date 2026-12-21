@@ -31,7 +31,7 @@ for (const a of plan.nodes) for (const b of plan.nodes)
                         a.y+a.height <= b.y || b.y+b.height <= a.y)
 const lines = routes(s,plan.nodes)
 assert(lines.length > 3)
-for (const l of lines) assert.match(l.path,/^M-?\d+ -?\d+( (?:[HLV]-?\d+(?: -?\d+)?|Q-?\d+ -?\d+ -?\d+ -?\d+))+$/)
+for (const l of lines) assert.match(l.path,/^M-?\d+ -?\d+( (?:[HLV]-?\d+(?: -?\d+)?|Q-?\d+ -?\d+ -?\d+ -?\d+|C-?\d+ -?\d+ -?\d+ -?\d+ -?\d+ -?\d+))+$/)
 const backend = s.routes[0].backendHostIds[0]
 assert(trace(lines,"edge").active[backend])
 assert(trace(lines,backend).active.edge)

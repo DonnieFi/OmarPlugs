@@ -7,11 +7,13 @@ import inspect
 import json
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -35,7 +37,10 @@ from collectors.pihole_v6 import (
     parse_pihole_network_devices,
     parse_pihole_stats_summary,
     persist_tofu_tls_pin,
+    parse_retry_after,
     read_limited,
+    redact_secrets,
+    resolve_tls_trust,
     tls_origin,
     validate_provider_url,
 )
@@ -567,6 +572,19 @@ class TestPiholeV6Provider(unittest.TestCase):
                 # Persisting a different pin for same origin raises SSLCertVerificationError
                 with self.assertRaises(ssl.SSLCertVerificationError):
                     persist_tofu_tls_pin(pin_store, tls_origin(url), "cd" * 32)
+
+                # Existing stored pin mismatch must fail closed without TOFU re-enrollment.
+                wrong_store = base / "wrong-pins.json"
+                wrong_store.write_text(
+                    json.dumps({tls_origin(url): {"sha256": "ab" * 32}}),
+                    encoding="utf-8",
+                )
+                wrong_store.chmod(0o600)
+                stored_trust = resolve_tls_trust(url, pin_store_path=wrong_store, tofu=True)
+                self.assertEqual(stored_trust.mode, "pin")
+                with self.assertRaises(Exception):
+                    http_exchange("GET", url, trust=stored_trust)
+                self.assertEqual(load_stored_tls_pin(wrong_store, tls_origin(url)), "ab" * 32)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -609,6 +627,172 @@ class TestPiholeV6Provider(unittest.TestCase):
         # Idle LAN stats with queries.total == 0 is cleanly parsed
         stats = parse_pihole_stats_summary({"queries": {"total": 0, "blocked": 0}, "clients": {"active": 0, "total": 0}})
         self.assertEqual(stats["queries"]["total"], 0)
+
+    def test_invalid_pins_corrupted_pin_store_and_exact_0600_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            with self.assertRaises(ValueError):
+                resolve_tls_trust("https://pihole.lan", fingerprint="ab" * 31)
+            with self.assertRaises(ValueError):
+                PiholeV6Provider(
+                    PiholeInstanceConfig(instance_id="x", url="https://pihole.lan", fingerprint="ab" * 31),
+                    password="pw",
+                    transport=_FakePiholeServer(),
+                )
+            with self.assertRaises(ValueError):
+                build_pihole_providers([{"id": "x", "url": "https://pihole.lan", "fingerprint": "zz" * 32}])
+
+            pin = base / "pins.json"
+            pin.write_text("{broken", encoding="utf-8")
+            pin.chmod(0o600)
+            with self.assertRaises(ValueError):
+                load_stored_tls_pin(pin, "https://pihole.lan:443")
+            with self.assertRaises(ValueError):
+                resolve_tls_trust("https://pihole.lan", pin_store_path=pin, tofu=True)
+
+            pin.write_text(json.dumps({"https://pihole.lan:443": {"sha256": "not-a-fingerprint"}}), encoding="utf-8")
+            pin.chmod(0o600)
+            with self.assertRaises(ValueError):
+                load_stored_tls_pin(pin, "https://pihole.lan:443")
+
+            pin.write_text(json.dumps({}), encoding="utf-8")
+            pin.chmod(0o640)
+            with self.assertRaises(PermissionError):
+                load_stored_tls_pin(pin, "https://pihole.lan:443")
+
+            sec = base / "secrets.json"
+            sec.write_text("{}", encoding="utf-8")
+            for mode in (0o400, 0o640):
+                sec.chmod(mode)
+                with self.assertRaises(PermissionError):
+                    load_pihole_secret(instance_id="x", url="https://pihole.lan", secrets_path=sec)
+
+            fifo = base / "fifo.json"
+            os.mkfifo(fifo)
+            with self.assertRaises(PermissionError):
+                load_pihole_secret(instance_id="x", url="https://pihole.lan", secrets_path=fifo)
+
+    def test_probe_honors_backoff_and_bounds_retry_after(self) -> None:
+        now = [1000.0]
+        srv = _FakePiholeServer(rate_limit_path="/api/auth", retry_after="999999999")
+        cfg = PiholeInstanceConfig(instance_id="suji", url="https://192.168.1.7")
+        provider = PiholeV6Provider(cfg, password="app-secret-1234", transport=srv, clock=lambda: now[0])
+        b1 = provider.collect()
+        self.assertEqual(b1.status, "rate_limited")
+        self.assertLessEqual(b1.metadata["retryAfterSec"], 900.0)
+        calls_before = len(srv.calls)
+        probe = provider.probe()
+        self.assertFalse(probe["available"])
+        self.assertTrue(probe.get("rateLimited"))
+        self.assertEqual(len(srv.calls), calls_before)
+        self.assertIsNone(parse_retry_after("inf"))
+        self.assertIsNone(parse_retry_after("nan"))
+
+    def test_session_refresh_and_superseded_sid_release(self) -> None:
+        now = [1000.0]
+        srv = _FakePiholeServer()
+        cfg = PiholeInstanceConfig(instance_id="suji", url="https://192.168.1.7")
+        provider = PiholeV6Provider(cfg, password="app-secret-1234", transport=srv, clock=lambda: now[0])
+        try:
+            provider.collect()
+            now[0] = 1200.0
+            provider.collect()
+            now[0] = 1400.0
+            provider.collect()
+            post_auths = [c for c in srv.calls if c["method"] == "POST" and c["path"] == "/api/auth"]
+            self.assertEqual(len(post_auths), 1)
+            self.assertEqual(len(srv.active_sids), 1)
+
+            # Client-side expiry while server still holds seat triggers re-auth and releases old seat.
+            now[0] = 1700.0
+            provider.collect()
+            post_auths = [c for c in srv.calls if c["method"] == "POST" and c["path"] == "/api/auth"]
+            deletes = [c for c in srv.calls if c["method"] == "DELETE" and c["path"] == "/api/auth"]
+            self.assertEqual(len(post_auths), 2)
+            self.assertGreaterEqual(len(deletes), 1)
+            self.assertEqual(len(srv.active_sids), 1)
+        finally:
+            provider.close()
+        self.assertEqual(srv.active_sids, set())
+
+    def test_auth_http_500_is_unreachable_not_auth_failed(self) -> None:
+        def transport(method, url, headers, body, trust, timeout_s, max_bytes):
+            return 500, {}, b'{"session":{"valid":false,"message":"internal error"}}', trust
+
+        cfg = PiholeInstanceConfig(instance_id="suji", url="https://192.168.1.7")
+        batch = PiholeV6Provider(cfg, password="app-secret-1234", transport=transport).collect()
+        self.assertEqual(batch.status, "unreachable")
+
+    def test_short_credentials_redacted_from_probe_batch_and_snapshot(self) -> None:
+        secret = "pw1"
+
+        class _LeakyTransport:
+            def __call__(self, method, url, headers, body, trust, timeout_s, max_bytes):
+                raise OSError(f"transport failure echoing {secret}")
+
+        cfg = PiholeInstanceConfig(instance_id="suji", url="https://192.168.1.7")
+        provider = PiholeV6Provider(cfg, password=secret, transport=_LeakyTransport())
+        probe = provider.probe()
+        self.assertNotIn(secret, json.dumps(probe))
+        batch = provider.collect()
+        self.assertNotIn(secret, json.dumps(batch.to_dict()))
+        snap = build_snapshot_v3([batch])
+        self.assertNotIn(secret, json.dumps(snap))
+        self.assertEqual(validate_snapshot_v3(snap), [])
+        self.assertNotIn(secret, redact_secrets(f"x {secret} y", [secret]))
+
+    def test_url_guardrails_and_verified_plaintext_http_destination(self) -> None:
+        for bad in (
+            "https://pihole.lan/admin",
+            "https://pihole.lan?x=1",
+            "https://pihole.lan#frag",
+            "http://pihole",
+            "http://pihole.arpa",
+        ):
+            with self.assertRaises(ValueError):
+                validate_provider_url(bad)
+
+        seen_host: list[str] = []
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                seen_host.append(str(self.headers.get("Host") or ""))
+                body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {"http_proxy": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:1"},
+            ):
+                code, _hdrs, body, _trust = http_exchange(
+                    "GET", f"http://localhost:{port}/api/auth", timeout_s=2.0
+                )
+            self.assertEqual(code, 200)
+            self.assertEqual(body, b"{}")
+            self.assertEqual(seen_host, [f"localhost:{port}"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # A local-looking hostname resolving to a public IP is refused before connect.
+        fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 80))]
+        with mock.patch("collectors.pihole_v6.socket.getaddrinfo", return_value=fake_info):
+            with self.assertRaises(ValueError):
+                http_exchange("GET", "http://pihole.lan/", timeout_s=1.0)
+
+
 
 
 if __name__ == "__main__":

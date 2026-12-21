@@ -22,24 +22,28 @@ reused by other optional DNS providers in ``collectors/``.
 from __future__ import annotations
 
 import email.utils
+import fcntl
 import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
 import ssl
 import stat
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 import plugin_paths
 from collectors.identity import (
@@ -78,8 +82,10 @@ _LOCAL_HTTP_SUFFIXES: tuple[str, ...] = (
     ".home.arpa",
     ".internal",
     ".home",
-    ".arpa",
 )
+_PIN_STORE_PROCESS_LOCK = threading.RLock()
+_TLS_VERIFY_CODES_SELF_SIGNED_OR_UNKNOWN_CA = frozenset({18, 19, 20, 21, 27})
+_RETRY_AFTER_MAX_S = 900.0
 _LEASE_TIME_RE = re.compile(r"^(?:\d+[smhdw]?|infinite|ignore)$", re.I)
 
 
@@ -122,15 +128,22 @@ def _host_is_ip(host: str) -> bool:
 
 
 def is_local_or_lan_host(host: str) -> bool:
-    """True when host is loopback, RFC1918/ULA/overlay IP, or local LAN hostname."""
+    """True when host is loopback, RFC1918/ULA/overlay IP, or a local LAN hostname.
+
+    Single-label hostnames other than ``localhost`` are rejected: they cannot
+    be verified as LAN destinations without resolving them.  The resolved
+    address is additionally verified for plaintext HTTP in ``http_exchange()``.
+    """
     cleaned = str(host or "").strip().strip("[]").rstrip(".").lower()
     if not cleaned:
         return False
     try:
         ip_obj = ipaddress.ip_address(cleaned)
     except ValueError:
-        if cleaned == "localhost" or "." not in cleaned:
+        if cleaned == "localhost":
             return True
+        if "." not in cleaned:
+            return False
         return cleaned.endswith(_LOCAL_HTTP_SUFFIXES)
 
     if ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local:
@@ -140,6 +153,32 @@ def is_local_or_lan_host(host: str) -> bool:
     if ip_obj.version == 6 and ip_obj in TAILSCALE_V6_NET:
         return True
     return False
+
+
+def validate_http_header_value(value: str, label: str = "HTTP header value") -> str:
+    """Reject CR/LF/control characters before a credential enters urllib/http.client.
+
+    Error messages deliberately never include the rejected value.
+    """
+    text = str(value or "")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError(f"invalid {label}: control characters are not permitted")
+    return text
+
+
+def resolver_id_for(address: str, port: int = 53) -> str:
+    """Canonical resolver endpoint identity including address and port."""
+    nip = normalize_ip(address)
+    canonical = nip.ip if nip else (sanitize_plain_text(address) or str(address))
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError):
+        port_num = 53
+    if port_num == 53:
+        return f"resolver:{canonical}"
+    if ":" in canonical and not canonical.startswith("["):
+        canonical = f"[{canonical}]"
+    return f"resolver:{canonical}:{port_num}"
 
 
 def validate_provider_url(url: str, *, allow_local_http: bool = True) -> tuple[str, bool, str | None]:
@@ -159,6 +198,10 @@ def validate_provider_url(url: str, *, allow_local_http: bool = True) -> tuple[s
         raise ValueError("provider URL is missing host")
     if parsed.username or parsed.password:
         raise ValueError("credentials must not be embedded in provider URLs; use 0600 secrets file")
+    if parsed.path not in ("", "/"):
+        raise ValueError("provider base URL must not include a path; configure only scheme://host[:port]")
+    if parsed.query or parsed.fragment:
+        raise ValueError("provider base URL must not include a query string or fragment")
 
     if scheme == "http":
         if not allow_local_http or not is_local_or_lan_host(host):
@@ -183,22 +226,117 @@ class TlsTrust:
     tofu: bool = False
     origin: str = ""
     pin_store_path: Path | None = None
+    pinned_at: str | None = None
+
+
+def _read_private_0600_bytes(path: Path, *, label: str = "private file") -> bytes | None:
+    """Read an owner-only 0600 regular file via one verified descriptor.
+
+    Returns ``None`` only when the file does not exist.  Symlinks, FIFOs,
+    devices, wrong owners, non-0600 modes, and read errors all fail closed.
+    ``O_NONBLOCK`` prevents a hostile FIFO from blocking before ``fstat()``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PermissionError(f"{label} unavailable or unsafe: {path}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"{label} must be a regular file: {path}")
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"{label} must be owned by the current user: {path}")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            raise PermissionError(f"{label} must be mode 0600: {path}")
+        if st.st_size > 4 * 1024 * 1024:
+            raise PermissionError(f"{label} exceeds maximum safe size: {path}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _parse_pin_store(raw: bytes, path: Path) -> dict[str, str]:
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(f"corrupted TLS pin store: {path}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"TLS pin store must contain a JSON object: {path}")
+    out: dict[str, str] = {}
+    for origin, row in parsed.items():
+        if not isinstance(origin, str) or not origin:
+            raise ValueError(f"invalid TLS pin store origin entry: {path}")
+        if isinstance(row, dict):
+            raw_fp = row.get("sha256")
+        elif isinstance(row, str):
+            raw_fp = row
+        else:
+            raise ValueError(f"invalid TLS pin store entry for {origin}: {path}")
+        fp = normalize_fingerprint(str(raw_fp or ""))
+        if not fp:
+            raise ValueError(f"invalid stored TLS fingerprint for {origin}: {path}")
+        out[origin] = fp
+    return out
+
+
+def _atomic_write_private_json(path: Path, value: Any) -> None:
+    plugin_paths.ensure_private_dir(Path(path).parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=Path(path).name + ".", suffix=".tmp", dir=str(Path(path).parent))
+    tmp = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+@contextmanager
+def _pin_store_process_lock(pin_store_path: Path) -> Iterator[None]:
+    plugin_paths.ensure_private_dir(Path(pin_store_path).parent)
+    lock_path = Path(pin_store_path).with_name(Path(pin_store_path).name + ".lock")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with _PIN_STORE_PROCESS_LOCK:
+            yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def load_stored_tls_pin(pin_store_path: Path, origin: str) -> str:
-    """Read a stored leaf SHA-256 pin from a private 0600 JSON file."""
-    try:
-        os.lstat(pin_store_path)
-    except FileNotFoundError:
+    """Read a stored leaf SHA-256 pin from a private 0600 JSON file.
+
+    Missing store means no prior pins; corrupted stores or malformed entries
+    fail closed with ``PermissionError``/``ValueError``.
+    """
+    raw = _read_private_0600_bytes(Path(pin_store_path), label="TLS pin store")
+    if raw is None:
         return ""
-    plugin_paths.assert_private_secrets_file(pin_store_path)
-    data = plugin_paths.load_json_or(pin_store_path, {})
-    if not isinstance(data, dict):
-        return ""
-    row = data.get(origin)
-    if isinstance(row, dict):
-        return normalize_fingerprint(str(row.get("sha256") or ""))
-    return normalize_fingerprint(str(row or ""))
+    pins = _parse_pin_store(raw, Path(pin_store_path))
+    return pins.get(origin, "")
 
 
 def persist_tofu_tls_pin(pin_store_path: Path, origin: str, fingerprint: str) -> None:
@@ -206,33 +344,26 @@ def persist_tofu_tls_pin(pin_store_path: Path, origin: str, fingerprint: str) ->
     fp = normalize_fingerprint(fingerprint)
     if not fp:
         raise ValueError("invalid SHA-256 certificate fingerprint")
-    existing: dict[str, Any] = {}
-    try:
-        os.lstat(pin_store_path)
-        exists = True
-    except FileNotFoundError:
-        exists = False
-    if exists:
-        plugin_paths.assert_private_secrets_file(pin_store_path)
-        loaded = plugin_paths.load_json_or(pin_store_path, {})
-        if isinstance(loaded, dict):
-            existing = loaded
+    path = Path(pin_store_path)
+    with _pin_store_process_lock(path):
+        raw = _read_private_0600_bytes(path, label="TLS pin store")
+        existing: dict[str, str] = {}
+        if raw is not None:
+            if not raw.strip():
+                raise ValueError(f"corrupted TLS pin store: {path}")
+            existing = _parse_pin_store(raw, path)
 
-    prior = ""
-    row = existing.get(origin)
-    if isinstance(row, dict):
-        prior = normalize_fingerprint(str(row.get("sha256") or ""))
-    elif row:
-        prior = normalize_fingerprint(str(row))
-    if prior and prior != fp:
-        raise ssl.SSLCertVerificationError(f"TLS pin mismatch for {origin}")
+        prior = existing.get(origin, "")
+        if prior and prior != fp:
+            raise ssl.SSLCertVerificationError(f"TLS pin mismatch for {origin}")
 
-    existing[origin] = {
-        "sha256": fp,
-        "capturedAt": utc_now_iso(),
-    }
-    plugin_paths.atomic_write_json(pin_store_path, existing)
-    os.chmod(pin_store_path, plugin_paths.SECRETS_FILE_MODE)
+        captured_at = utc_now_iso()
+        existing[origin] = fp
+        payload: dict[str, Any] = {
+            key: {"sha256": value, "capturedAt": captured_at}
+            for key, value in sorted(existing.items())
+        }
+        _atomic_write_private_json(path, payload)
 
 
 def resolve_tls_trust(
@@ -241,12 +372,17 @@ def resolve_tls_trust(
     ca_file: str | None = None,
     fingerprint: str | None = None,
     pin_store_path: Path | None = None,
-    tofu: bool = True,
+    tofu: bool = False,
 ) -> TlsTrust:
-    """Build TLS trust policy. Never returns an unverified/disabled mode."""
+    """Build TLS trust policy. Never silently downgrades malformed explicit pins."""
     origin = tls_origin(url)
     explicit_ca = str(ca_file or "").strip()
-    explicit_fp = normalize_fingerprint(str(fingerprint or ""))
+    raw_fp = "" if fingerprint is None else str(fingerprint).strip()
+    explicit_fp = ""
+    if raw_fp:
+        explicit_fp = normalize_fingerprint(raw_fp)
+        if not explicit_fp:
+            raise ValueError("invalid explicit SHA-256 certificate fingerprint")
     if explicit_ca:
         return TlsTrust(mode="ca", ca_file=explicit_ca, origin=origin, pin_store_path=pin_store_path)
     if explicit_fp:
@@ -258,8 +394,7 @@ def resolve_tls_trust(
     return TlsTrust(mode="system", tofu=bool(tofu), origin=origin, pin_store_path=pin_store_path)
 
 
-def capture_peer_fingerprint(url: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> str:
-    """Perform a TLS handshake only (no HTTP bytes, no credentials) and return leaf SHA-256."""
+def _capture_peer_certificate(url: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> tuple[str, bytes]:
     parsed = urllib.parse.urlparse(url)
     host = parsed.hostname or ""
     if not host:
@@ -273,22 +408,134 @@ def capture_peer_fingerprint(url: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) 
             der = ssock.getpeercert(binary_form=True) or b""
     if not der:
         raise RuntimeError("TLS handshake failed: peer sent no certificate")
-    return cert_sha256(der)
+    return cert_sha256(der), der
+
+
+def capture_peer_fingerprint(url: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> str:
+    """Perform a TLS handshake only (no HTTP bytes, no credentials) and return leaf SHA-256."""
+    fp, _der = _capture_peer_certificate(url, timeout_s=timeout_s)
+    return fp
+
+
+def _decode_der_certificate(der: bytes) -> dict[str, Any]:
+    pem = ssl.DER_cert_to_PEM_cert(der)
+    fd, tmp_name = tempfile.mkstemp(prefix="lanarchy-pin-cert-", suffix=".pem")
+    tmp = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(pem)
+        return ssl._ssl._test_decode_cert(str(tmp))  # type: ignore[attr-defined]
+    except Exception as exc:
+        raise ssl.SSLCertVerificationError("unable to decode pinned peer certificate") from exc
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _hostname_from_hostport(host: str) -> str:
+    raw = str(host or "").strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end > 0:
+            return raw[1:end]
+        return raw
+    if raw.count(":") == 1:
+        name, port = raw.rsplit(":", 1)
+        if port.isdigit():
+            return name
+    return raw
+
+
+def _certificate_matches_host(der: bytes, host: str) -> bool:
+    """Verify certificate SAN/CN identity for a pinned leaf (fail closed)."""
+    cert = _decode_der_certificate(der)
+    hostname = _hostname_from_hostport(host).strip("[]").rstrip(".").lower()
+    if not hostname:
+        return False
+    san = cert.get("subjectAltName") or ()
+    dns_names = [str(v).rstrip(".").lower() for k, v in san if str(k).lower() == "dns"]
+    ip_sans = [str(v) for k, v in san if str(k).lower() == "ip address"]
+    cns = [
+        str(v).strip("[]").rstrip(".").lower()
+        for rdn in (cert.get("subject") or ())
+        for k, v in rdn
+        if str(k) == "commonName"
+    ]
+    host_ip = normalize_ip(hostname)
+    if host_ip is not None:
+        for raw_ip in ip_sans:
+            nip = normalize_ip(raw_ip)
+            if nip is not None and nip.ip == host_ip.ip:
+                return True
+        if hostname in dns_names:
+            return True
+        if not ip_sans and not dns_names and hostname in cns:
+            return True
+        return False
+    names = dns_names or cns
+    for name in names:
+        if not name:
+            continue
+        matcher = getattr(ssl, "_dnsname_match", None)
+        if matcher is not None:
+            try:
+                if matcher(name, hostname):
+                    return True
+                continue
+            except Exception:
+                pass
+        if name == hostname:
+            return True
+        if name.startswith("*.") and hostname.count(".") == name.count(".") and hostname.endswith(name[1:]):
+            return True
+    return False
 
 
 def _is_tls_verify_error(exc: BaseException) -> bool:
-    if isinstance(exc, ssl.SSLCertVerificationError):
-        return True
-    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError):
-        return True
-    return isinstance(exc, ssl.SSLError) and "CERTIFICATE" in str(exc).upper()
+    """True only for first-contact unknown-CA/self-signed trust failures eligible for TOFU.
+
+    Hostname mismatches, expired/not-yet-valid certificates, and generic SSL or
+    transport failures are never TOFU-eligible.
+    """
+    candidate: Any = exc
+    if isinstance(candidate, urllib.error.URLError):
+        candidate = candidate.reason
+    if not isinstance(candidate, ssl.SSLError):
+        return False
+    code = getattr(candidate, "verify_code", None)
+    message = (getattr(candidate, "verify_message", "") or str(candidate)).lower()
+    if code is not None:
+        try:
+            return int(code) in _TLS_VERIFY_CODES_SELF_SIGNED_OR_UNKNOWN_CA
+        except (TypeError, ValueError):
+            return False
+    if not isinstance(candidate, ssl.SSLCertVerificationError):
+        return False
+    if any(
+        phrase in message
+        for phrase in ("hostname mismatch", "not valid for", "expired", "not yet valid", "revoked")
+    ):
+        return False
+    return any(
+        phrase in message
+        for phrase in (
+            "self-signed certificate",
+            "self signed certificate",
+            "unable to get local issuer certificate",
+            "unable to verify the first certificate",
+        )
+    )
 
 
 def _ssl_context_for(trust: TlsTrust) -> ssl.SSLContext:
     if trust.mode == "ca":
+        if not str(trust.ca_file or "").strip():
+            raise ValueError("TLS CA mode requires ca_file")
         ctx = ssl.create_default_context(cafile=trust.ca_file)
-    else:
+    elif trust.mode == "system":
         ctx = ssl.create_default_context()
+    else:
+        raise ValueError(f"unsupported TLS trust mode for verification context: {trust.mode!r}")
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.check_hostname = True
     return ctx
@@ -298,11 +545,14 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     """Handshake and verify leaf SHA-256 pin before any HTTP bytes are sent."""
 
     def __init__(self, fingerprint: str) -> None:
+        fp = normalize_fingerprint(fingerprint)
+        if not fp:
+            raise ValueError("invalid TLS pin fingerprint")
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         super().__init__(context=ctx)
-        self._fingerprint = fingerprint
+        self._fingerprint = fp
 
     def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
         return self.do_open(self._pinned_connection, req)
@@ -319,6 +569,9 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
             if got != self._fingerprint:
                 conn.close()
                 raise ssl.SSLCertVerificationError(f"TLS pin mismatch (got {got[:16]}...)")
+            if not _certificate_matches_host(der, host):
+                conn.close()
+                raise ssl.SSLCertVerificationError("TLS pinned certificate does not match origin hostname")
 
         conn.connect = connect_and_pin  # type: ignore[method-assign]
         return conn
@@ -332,20 +585,27 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def build_https_opener(trust: TlsTrust | None) -> urllib.request.OpenerDirector:
-    """Build a urllib opener enforcing TLS verification/pinning and no-redirect."""
-    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+    """Build a urllib opener enforcing TLS verification/pinning, no redirect, no proxy."""
+    handlers: list[urllib.request.BaseHandler] = [
+        _NoRedirectHandler(),
+        urllib.request.ProxyHandler({}),
+    ]
     if trust is not None:
         if trust.mode == "pin":
-            if not trust.fingerprint:
+            if not normalize_fingerprint(trust.fingerprint or ""):
                 raise RuntimeError("TLS pin mode requires a non-empty SHA-256 fingerprint")
             handlers.append(_PinnedHTTPSHandler(trust.fingerprint))
-        else:
+        elif trust.mode in ("system", "ca"):
             handlers.append(urllib.request.HTTPSHandler(context=_ssl_context_for(trust)))
+        else:
+            raise RuntimeError(f"unsupported TLS trust mode: {trust.mode!r}")
     return urllib.request.build_opener(*handlers)
 
 
 def read_limited(resp: Any, *, max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES) -> bytes:
     """Read at most ``max_bytes`` from a response stream; reject oversized payloads."""
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(f"invalid max_bytes ceiling: {max_bytes!r}")
     data = resp.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise RuntimeError(f"HTTP response exceeds {max_bytes} byte ceiling")
@@ -357,26 +617,12 @@ def load_private_secrets_json(path: Path) -> dict[str, Any]:
 
     Returns ``{}`` only when ``path`` does not exist at all.
     Raises ``PermissionError`` if ``path`` is a symlink, non-regular file,
-    wrong owner, or has any group/other permission bits set.
+    wrong owner, or not exactly mode 0600.
     """
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
+    raw_bytes = _read_private_0600_bytes(Path(path), label="private secrets file")
+    if raw_bytes is None:
         return {}
-    plugin_paths.assert_private_secrets_file(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077):
-            os.close(fd)
-            raise PermissionError(f"private secrets file must be user-owned mode 0600 regular file: {path}")
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            raw = fh.read().strip()
-    except PermissionError:
-        raise
-    except OSError as exc:
-        raise PermissionError(f"unable to read private secrets file: {path}") from exc
+    raw = raw_bytes.decode("utf-8").strip()
     if not raw:
         return {}
     parsed = json.loads(raw)
@@ -388,10 +634,9 @@ def load_private_secrets_json(path: Path) -> dict[str, Any]:
 def redact_secrets(text: str, secrets: Iterable[str | None]) -> str:
     """Strip any secret token/password/SID from error or diagnostic strings."""
     out = str(text or "")
-    for secret in secrets:
-        s = str(secret or "")
-        if len(s) >= 4:
-            out = out.replace(s, "[REDACTED]")
+    unique = sorted({str(secret) for secret in secrets if secret is not None and str(secret) != ""}, key=len, reverse=True)
+    for secret in unique:
+        out = out.replace(secret, "[REDACTED]")
     return out
 
 
@@ -402,15 +647,20 @@ def parse_retry_after(header_value: str | None, *, now_epoch: float | None = Non
         return None
     try:
         secs = float(raw)
+        if not math.isfinite(secs):
+            return None
         return max(0.0, secs)
-    except ValueError:
+    except (ValueError, OverflowError):
         pass
     try:
         dt = email.utils.parsedate_to_datetime(raw)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         now = time.time() if now_epoch is None else now_epoch
-        return max(0.0, dt.timestamp() - now)
+        secs = dt.timestamp() - now
+        if not math.isfinite(secs):
+            return None
+        return max(0.0, secs)
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -439,6 +689,67 @@ def epoch_to_iso(value: Any) -> str | None:
         return None
 
 
+def _validated_local_http_target(url: str, timeout_s: float) -> tuple[str, str]:
+    """Resolve and verify a plaintext HTTP target is a local/LAN address.
+
+    Returns ``(rewritten_url_with_validated_ip, Host_header_value)`` so the
+    socket connects directly to the verified address (no proxy, no rebinding).
+    """
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.scheme or "").lower() != "http":
+        raise ValueError("plaintext HTTP validation requires an http URL")
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError("HTTP URL is missing host")
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("HTTP URL has an invalid port") from exc
+    port = explicit_port or 80
+    if not is_local_or_lan_host(host):
+        raise ValueError(f"plaintext HTTP is only permitted for loopback/LAN hosts, refused {host!r}")
+
+    if _host_is_ip(host):
+        nip = normalize_ip(host)
+        if nip is None or not is_local_or_lan_host(nip.ip):
+            raise ValueError(f"plaintext HTTP target is not a LAN/loopback IP: {host!r}")
+        address = nip.ip
+    else:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise OSError(f"unable to resolve local HTTP provider host {host!r}") from exc
+        if not infos:
+            raise OSError(f"unable to resolve local HTTP provider host {host!r}")
+        resolved: list[str] = []
+        for info in infos:
+            sockaddr = info[4]
+            raw_addr = str(sockaddr[0])
+            nip = normalize_ip(raw_addr)
+            if nip is None or not is_local_or_lan_host(nip.ip):
+                raise ValueError(
+                    f"plaintext HTTP host {host!r} resolved to non-local address {raw_addr!r}; refused"
+                )
+            if nip.ip not in resolved:
+                resolved.append(nip.ip)
+        if not resolved:
+            raise OSError(f"unable to resolve local HTTP provider host {host!r}")
+        # Prefer IPv4 when both families are available and local.
+        resolved.sort(key=lambda a: (0 if ":" not in a else 1, a))
+        address = resolved[0]
+
+    netloc = f"[{address}]" if ":" in address else address
+    if explicit_port is not None and explicit_port != 80:
+        netloc = f"{netloc}:{explicit_port}"
+    rewritten = urllib.parse.urlunparse(
+        ("http", netloc, parsed.path or "/", parsed.params, parsed.query, parsed.fragment)
+    )
+    host_for_header = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    if explicit_port is not None and explicit_port != 80:
+        host_for_header = f"{host_for_header}:{explicit_port}"
+    return rewritten, host_for_header
+
+
 def http_exchange(
     method: str,
     url: str,
@@ -455,37 +766,78 @@ def http_exchange(
     HTTPError responses (e.g. 401, 429) are returned with their status code and
     bounded body rather than raised, so callers can inspect headers/JSON cleanly.
     """
-    req = urllib.request.Request(url, data=body, headers=dict(headers or {}), method=method)
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(f"invalid max_bytes ceiling: {max_bytes!r}")
+    if not isinstance(timeout_s, (int, float)) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0:
+        raise ValueError(f"invalid HTTP timeout: {timeout_s!r}")
+    base_headers: dict[str, str] = {}
+    for hk, hv in dict(headers or {}).items():
+        header_name = str(hk)
+        header_value = validate_http_header_value(str(hv), f"HTTP header {header_name}")
+        if not header_name or any(ch in header_name for ch in "\r\n:"):
+            raise ValueError("invalid HTTP header name")
+        base_headers[header_name] = header_value
+
+    parsed_url = urllib.parse.urlparse(url)
+    scheme = (parsed_url.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported URL scheme {scheme!r}")
+    is_https = scheme == "https"
     live_trust = trust
-    is_https = urllib.parse.urlparse(url).scheme.lower() == "https"
+    request_url = url
+    if scheme == "http":
+        request_url, host_header = _validated_local_http_target(url, float(timeout_s))
+        base_headers = {k: v for k, v in base_headers.items() if k.lower() != "host"}
+        base_headers["Host"] = validate_http_header_value(host_header, "Host header")
+
+    req = urllib.request.Request(request_url, data=body, headers=base_headers, method=method)
 
     def _attempt(active_trust: TlsTrust | None) -> tuple[int, dict[str, str], bytes]:
         opener = build_https_opener(active_trust if is_https else None)
         try:
-            with opener.open(req, timeout=timeout_s) as resp:
+            with opener.open(req, timeout=float(timeout_s)) as resp:
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 return int(resp.status), resp_headers, read_limited(resp, max_bytes=max_bytes)
         except urllib.error.HTTPError as err:
             resp_headers = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
             try:
                 err_body = read_limited(err, max_bytes=max_bytes)
-            except Exception:
-                err_body = b""
+            finally:
+                try:
+                    err.close()
+                except Exception:
+                    pass
             return int(err.code), resp_headers, err_body
 
     try:
         code, hdrs, data = _attempt(live_trust)
         return code, hdrs, data, live_trust
     except Exception as exc:
-        if is_https and live_trust is not None and live_trust.tofu and _is_tls_verify_error(exc):
-            fingerprint = capture_peer_fingerprint(url, timeout_s=timeout_s)
+        if (
+            is_https
+            and live_trust is not None
+            and live_trust.mode == "system"
+            and live_trust.tofu
+            and _is_tls_verify_error(exc)
+        ):
+            fingerprint, der = _capture_peer_certificate(url, timeout_s=float(timeout_s))
+            if not _certificate_matches_host(der, parsed_url.hostname or ""):
+                raise ssl.SSLCertVerificationError(
+                    "TOFU certificate identity does not match the configured origin hostname"
+                )
             if live_trust.pin_store_path is not None:
                 persist_tofu_tls_pin(
                     live_trust.pin_store_path,
                     live_trust.origin or tls_origin(url),
                     fingerprint,
                 )
-            live_trust = replace(live_trust, mode="pin", fingerprint=fingerprint, tofu=False)
+            live_trust = replace(
+                live_trust,
+                mode="pin",
+                fingerprint=fingerprint,
+                tofu=False,
+                pinned_at=utc_now_iso(),
+            )
             code, hdrs, data = _attempt(live_trust)
             return code, hdrs, data, live_trust
         raise
@@ -591,7 +943,7 @@ class PiholeInstanceConfig:
     source_id: str | None = None
     ca_file: str | None = None
     fingerprint: str | None = None
-    tofu: bool = True
+    tofu: bool = False
     secrets_path: Path | None = None
     tls_pin_path: Path | None = None
     timeout_s: float = DEFAULT_TIMEOUT_S
@@ -1185,21 +1537,25 @@ class PiholeSessionManager:
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         transport: TransportFn | None = None,
         clock: Callable[[], float] | None = None,
+        initial_secrets: Iterable[str | None] | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._password_loader = password_loader
         self._trust = trust
         self._timeout_s = float(timeout_s)
         self._max_response_bytes = int(max_response_bytes)
+        if self._max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be positive")
         self._transport = transport or _default_transport
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
         self._sid: str | None = None
+        self._session_lifetime_s: float = 300.0
         self._valid_until: float = 0.0
         self._auth_not_required: bool = False
         self._backoff_until: float = 0.0
         self._rate_limit_streak: int = 0
-        self._known_secrets: set[str] = set()
+        self._known_secrets: set[str] = {str(s) for s in (initial_secrets or ()) if s is not None and str(s)}
 
     @property
     def has_active_session(self) -> bool:
@@ -1211,14 +1567,36 @@ class PiholeSessionManager:
         with self._lock:
             return max(0.0, self._backoff_until - self._clock())
 
+    @property
+    def tls_pinned_at(self) -> str | None:
+        with self._lock:
+            return self._trust.pinned_at if self._trust is not None else None
+
     def _sanitize_err(self, msg: str) -> str:
         return redact_secrets(msg, self._known_secrets)
+
+    def sanitize_diagnostic(self, msg: str) -> str:
+        with self._lock:
+            return self._sanitize_err(msg)
+
+    def _check_backoff_locked(self) -> None:
+        now = self._clock()
+        if now < self._backoff_until:
+            remaining = self._backoff_until - now
+            raise PiholeRateLimitError(
+                f"Pi-hole rate limit backoff active ({remaining:.0f}s remaining)",
+                retry_after_s=remaining,
+            )
 
     def _record_rate_limit(self, headers: dict[str, str]) -> float:
         self._rate_limit_streak += 1
         retry_after = parse_retry_after(headers.get("retry-after"))
-        exp_delay = min(DEFAULT_BACKOFF_MAX_S, DEFAULT_BACKOFF_BASE_S * (2 ** (self._rate_limit_streak - 1)))
-        delay = max(retry_after or 0.0, exp_delay) if retry_after is not None else exp_delay
+        if retry_after is not None and not math.isfinite(retry_after):
+            retry_after = None
+        exp_power = min(max(self._rate_limit_streak - 1, 0), 20)
+        exp_delay = min(DEFAULT_BACKOFF_MAX_S, DEFAULT_BACKOFF_BASE_S * (2 ** exp_power))
+        requested = retry_after if retry_after is not None else 0.0
+        delay = min(DEFAULT_BACKOFF_MAX_S, max(requested, exp_delay))
         self._backoff_until = self._clock() + delay
         return delay
 
@@ -1238,6 +1616,8 @@ class PiholeSessionManager:
         req_headers = {"Accept": "application/json"}
         if headers:
             req_headers.update(headers)
+        for hk, hv in req_headers.items():
+            validate_http_header_value(str(hv), f"HTTP header {hk}")
         try:
             code, resp_headers, resp_body, new_trust = self._transport(
                 method,
@@ -1250,21 +1630,22 @@ class PiholeSessionManager:
             )
             self._trust = new_trust
             return code, resp_headers, resp_body
-        except (ssl.SSLError, urllib.error.URLError, OSError, TimeoutError, RuntimeError) as exc:
+        except (ssl.SSLError, urllib.error.URLError, OSError, TimeoutError, RuntimeError, ValueError) as exc:
             raise PiholeUnreachableError(self._sanitize_err(f"{type(exc).__name__}: {exc}")) from exc
 
     @staticmethod
     def _decode_json(body: bytes) -> Any:
         if not body:
-            return {}
+            return None
         try:
             return json.loads(body.decode("utf-8", errors="replace"))
         except ValueError as exc:
-            raise PiholeUnreachableError(f"invalid JSON from Pi-hole API: {exc}") from exc
+            raise PiholeUnreachableError("invalid JSON from Pi-hole API") from exc
 
     def probe_auth(self) -> dict[str, Any]:
         """Cheap read-only check using ``GET /api/auth`` (never submits a password)."""
         with self._lock:
+            self._check_backoff_locked()
             headers: dict[str, str] = {}
             if self._sid:
                 headers["X-FTL-SID"] = self._sid
@@ -1275,37 +1656,43 @@ class PiholeSessionManager:
                     f"Pi-hole rate limited (429); retry after {delay:.0f}s",
                     retry_after_s=delay,
                 )
+            if code >= 500 or (code >= 400 and code not in (401, 403, 429)):
+                raise PiholeUnreachableError(f"Pi-hole /api/auth returned HTTP {code}")
             payload = self._decode_json(body) if body else {}
             session = payload.get("session") if isinstance(payload, dict) else {}
             if not isinstance(session, dict):
                 session = {}
-            valid = bool(session.get("valid"))
+            valid = bool(session.get("valid")) if code == 200 else False
             if code == 200 and valid and not self._sid:
                 self._auth_not_required = True
             return {
                 "httpStatus": code,
-                "reachable": code in (200, 401),
+                "reachable": code in (200, 401, 403),
                 "authenticated": valid,
-                "totpRequired": bool(session.get("totp")),
-                "validitySec": session.get("validity"),
+                "totpRequired": bool(session.get("totp")) if code == 200 else False,
+                "validitySec": session.get("validity") if code == 200 else None,
             }
+
+    def _release_superseded_sid_locked(self, old_sid: str | None) -> None:
+        if not old_sid:
+            return
+        try:
+            self._raw_call("DELETE", "/api/auth", headers={"X-FTL-SID": old_sid})
+        except Exception:
+            # Best-effort seat release; never let cleanup break the new session.
+            pass
 
     def _authenticate_locked(self) -> str | None:
         """Obtain a fresh session ID via ``POST /api/auth`` (caller holds lock)."""
-        now = self._clock()
-        if now < self._backoff_until:
-            remaining = self._backoff_until - now
-            raise PiholeRateLimitError(
-                f"Pi-hole rate limit backoff active ({remaining:.0f}s remaining)",
-                retry_after_s=remaining,
-            )
+        self._check_backoff_locked()
+        old_sid = self._sid
 
         try:
             password, totp = self._password_loader()
         except PermissionError as exc:
             raise PiholeAuthError(f"secrets file rejected: {exc}") from exc
         except (ValueError, OSError) as exc:
-            raise PiholeAuthError(f"unable to load Pi-hole secrets: {exc}") from exc
+            raise PiholeAuthError(self._sanitize_err(f"unable to load Pi-hole secrets: {exc}")) from exc
 
         if not password:
             # Check via GET /api/auth whether the instance permits passwordless reads.
@@ -1316,12 +1703,16 @@ class PiholeSessionManager:
                     f"Pi-hole rate limited (429); retry after {delay:.0f}s",
                     retry_after_s=delay,
                 )
+            if code >= 500:
+                raise PiholeUnreachableError(f"Pi-hole /api/auth returned HTTP {code}")
             payload = self._decode_json(body) if body else {}
             session = payload.get("session") if isinstance(payload, dict) else {}
             if code == 200 and isinstance(session, dict) and session.get("valid"):
                 self._auth_not_required = True
                 self._rate_limit_streak = 0
                 return None
+            if code >= 400 and code not in (401, 403):
+                raise PiholeUnreachableError(f"Pi-hole /api/auth returned HTTP {code}")
             raise PiholeAuthError("Pi-hole app password not configured in private 0600 secrets file")
 
         self._known_secrets.add(password)
@@ -1344,31 +1735,48 @@ class PiholeSessionManager:
                 f"Pi-hole login rate limited (429); retry after {delay:.0f}s",
                 retry_after_s=delay,
             )
+        if code in (401, 403):
+            raise PiholeAuthError(f"Pi-hole authentication failed (HTTP {code})")
+        if code != 200:
+            raise PiholeUnreachableError(f"Pi-hole /api/auth returned HTTP {code}")
 
         payload = self._decode_json(body) if body else {}
         session = payload.get("session") if isinstance(payload, dict) else {}
         if not isinstance(session, dict):
             session = {}
+        if not session.get("valid"):
+            raise PiholeAuthError("Pi-hole authentication failed (session not valid)")
 
-        if code == 401 or not session.get("valid"):
-            msg = sanitize_plain_text(session.get("message") or "authentication failed")
-            raise PiholeAuthError(self._sanitize_err(f"Pi-hole auth failed (HTTP {code}): {msg}"))
-        if code >= 400:
-            raise PiholeUnreachableError(f"Pi-hole auth endpoint returned HTTP {code}")
-
-        sid = str(session.get("sid") or "").strip()
+        raw_sid = session.get("sid")
+        sid = str(raw_sid).strip() if raw_sid is not None else ""
+        if sid:
+            try:
+                validate_http_header_value(sid, "Pi-hole session id")
+            except ValueError as exc:
+                raise PiholeAuthError("Pi-hole returned an invalid session id") from exc
+            self._known_secrets.add(sid)
         if not sid:
             # Passwordless server answered valid=true without issuing a SID.
             self._auth_not_required = True
             self._rate_limit_streak = 0
+            self._release_superseded_sid_locked(old_sid)
+            self._sid = None
+            self._valid_until = 0.0
             return None
 
-        self._known_secrets.add(sid)
-        validity = int(session.get("validity") or 300)
+        try:
+            validity = int(session.get("validity") or 300)
+        except (TypeError, ValueError):
+            validity = 300
+        if validity <= 0:
+            validity = 300
+        self._session_lifetime_s = float(validity)
         self._sid = sid
-        self._valid_until = self._clock() + max(10, validity - 15)
+        self._valid_until = self._clock() + max(10.0, self._session_lifetime_s - 15.0)
         self._auth_not_required = False
         self._rate_limit_streak = 0
+        if old_sid and old_sid != sid:
+            self._release_superseded_sid_locked(old_sid)
         return sid
 
     def get_json(self, path: str, *, query: dict[str, Any] | None = None) -> Any:
@@ -1379,14 +1787,9 @@ class PiholeSessionManager:
             full_path = f"{path}?{qs}"
 
         with self._lock:
-            now = self._clock()
-            if now < self._backoff_until:
-                remaining = self._backoff_until - now
-                raise PiholeRateLimitError(
-                    f"Pi-hole rate limit backoff active ({remaining:.0f}s remaining)",
-                    retry_after_s=remaining,
-                )
+            self._check_backoff_locked()
 
+            now = self._clock()
             if not self._auth_not_required and (not self._sid or now >= self._valid_until):
                 self._authenticate_locked()
 
@@ -1419,11 +1822,14 @@ class PiholeSessionManager:
                     raise PiholeAuthError(f"Pi-hole denied read access to {path} (HTTP 403)")
                 if code >= 400:
                     raise PiholeUnreachableError(f"Pi-hole {path} returned HTTP {code}")
+                if code != 200:
+                    raise PiholeUnreachableError(f"Pi-hole {path} returned unexpected HTTP {code}")
 
                 self._rate_limit_streak = 0
                 if self._sid:
-                    # Pi-hole FTL refreshes session timeout on each successful request.
-                    self._valid_until = max(self._valid_until, self._clock() + 120.0)
+                    # FTL refreshes its server-side session timeout on every
+                    # authenticated request, using the advertised validity.
+                    self._valid_until = self._clock() + max(10.0, self._session_lifetime_s - 15.0)
                 return self._decode_json(body)
 
             raise PiholeAuthError(f"Pi-hole authentication retry exhausted for {path}")
@@ -1446,6 +1852,53 @@ class PiholeSessionManager:
 # ---------------------------------------------------------------------------
 # Multi-instance Pi-hole v6 DnsProvider
 # ---------------------------------------------------------------------------
+
+
+_PIHOLE_DNS_RECORD_ENDPOINTS: frozenset[str] = frozenset(
+    {
+        "dns_hosts",
+        "dns_cname",
+        "dns_host_record",
+        "dhcp_hosts",
+        "dhcp_leases",
+        "network_devices",
+    }
+)
+
+
+def _pihole_payload_valid(key: str, payload: Any) -> bool:
+    """Validate that a 200 JSON payload has the expected Pi-hole v6 schema."""
+    if key in ("dns_hosts", "dns_cname"):
+        field = "hosts" if key == "dns_hosts" else "cnameRecords"
+        if isinstance(payload, dict):
+            cfg = payload.get("config")
+            dns = cfg.get("dns") if isinstance(cfg, dict) else payload.get("dns")
+            return isinstance(dns, dict) and isinstance(dns.get(field), list)
+        return False
+    if key == "dns_host_record":
+        if isinstance(payload, dict):
+            cfg = payload.get("config")
+            dns = cfg.get("dns") if isinstance(cfg, dict) else payload.get("dns")
+            if isinstance(dns, dict) and "hostRecord" in dns:
+                return isinstance(dns.get("hostRecord"), (str, list))
+        return False
+    if key == "dhcp_hosts":
+        if isinstance(payload, dict):
+            cfg = payload.get("config")
+            dhcp = cfg.get("dhcp") if isinstance(cfg, dict) else payload.get("dhcp")
+            return isinstance(dhcp, dict) and isinstance(dhcp.get("hosts"), list)
+        return False
+    if key == "dhcp_leases":
+        return (isinstance(payload, dict) and isinstance(payload.get("leases"), list)) or isinstance(payload, list)
+    if key == "network_devices":
+        return (isinstance(payload, dict) and isinstance(payload.get("devices"), list)) or isinstance(payload, list)
+    if key == "stats_summary":
+        return isinstance(payload, dict) and any(
+            isinstance(payload.get(k), dict) for k in ("queries", "clients", "gravity")
+        )
+    if key == "dns_blocking":
+        return isinstance(payload, dict) and "blocking" in payload
+    return isinstance(payload, dict)
 
 
 class PiholeV6Provider(DnsProvider):
@@ -1477,6 +1930,13 @@ class PiholeV6Provider(DnsProvider):
         self._name = sanitize_plain_text(config.name) or self._instance_id
         self._explicit_password = password
         self._explicit_totp = totp
+        if config.fingerprint is not None and str(config.fingerprint).strip():
+            if not normalize_fingerprint(str(config.fingerprint)):
+                raise ValueError("invalid Pi-hole TLS SHA-256 fingerprint")
+        if int(config.max_response_bytes) <= 0:
+            raise ValueError("max_response_bytes must be positive")
+        if int(config.max_devices) <= 0 or int(config.max_addresses) <= 0:
+            raise ValueError("max_devices and max_addresses must be positive")
 
         base_url, is_http, http_warning = validate_provider_url(config.url, allow_local_http=True)
         self._base_url = base_url
@@ -1486,7 +1946,7 @@ class PiholeV6Provider(DnsProvider):
         parsed_host = urllib.parse.urlparse(base_url).hostname or ""
         nip = normalize_ip(config.resolver_ip) if config.resolver_ip else normalize_ip(parsed_host)
         self._resolver_address = nip.ip if nip else (parsed_host or self._instance_id)
-        self._resolver_id = f"resolver:{self._resolver_address}"
+        self._resolver_id = resolver_id_for(self._resolver_address, int(config.dns_port))
 
         pin_path = config.tls_pin_path if config.tls_pin_path is not None else pihole_tls_pin_path()
         self._trust: TlsTrust | None = (
@@ -1508,6 +1968,7 @@ class PiholeV6Provider(DnsProvider):
             max_response_bytes=config.max_response_bytes,
             transport=transport,
             clock=clock,
+            initial_secrets=(self._explicit_password, self._explicit_totp),
         )
 
     def _load_credentials(self) -> tuple[str | None, str | None]:
@@ -1556,15 +2017,24 @@ class PiholeV6Provider(DnsProvider):
         """Read-only reachability probe via ``GET /api/auth`` (zero failed logins)."""
         try:
             info = self._session.probe_auth()
-            return {
+            pinned_at = self._session.tls_pinned_at
+            warnings = list(self._warnings)
+            if pinned_at:
+                note = f"TOFU TLS pin captured at {pinned_at}"
+                if note not in warnings:
+                    warnings.append(note)
+            out = {
                 "sourceId": self.source_id,
                 "providerKind": self.provider_kind,
                 "available": bool(info.get("reachable")),
                 "authenticated": bool(info.get("authenticated")),
                 "httpStatus": info.get("httpStatus"),
                 "capabilities": list(self.capabilities),
-                "warnings": list(self._warnings),
+                "warnings": warnings,
             }
+            if pinned_at:
+                out["tlsPinnedAt"] = pinned_at
+            return out
         except PiholeRateLimitError as exc:
             return {
                 "sourceId": self.source_id,
@@ -1574,7 +2044,7 @@ class PiholeV6Provider(DnsProvider):
                 "retryAfterSec": round(exc.retry_after_s, 1),
                 "capabilities": list(self.capabilities),
                 "warnings": list(self._warnings),
-                "error": str(exc)[:240],
+                "error": self._session.sanitize_diagnostic(str(exc))[:240],
             }
         except Exception as exc:
             return {
@@ -1583,7 +2053,7 @@ class PiholeV6Provider(DnsProvider):
                 "available": False,
                 "capabilities": list(self.capabilities),
                 "warnings": list(self._warnings),
-                "error": f"{type(exc).__name__}: {exc}"[:240],
+                "error": self._session.sanitize_diagnostic(f"{type(exc).__name__}: {exc}")[:240],
             }
 
     def collect(self) -> ObservationBatch:
@@ -1623,25 +2093,41 @@ class PiholeV6Provider(DnsProvider):
 
         for key, path, query in endpoints:
             try:
-                payloads[key] = self._session.get_json(path, query=query)
+                payload = self._session.get_json(path, query=query)
             except PiholeAuthError as exc:
                 fatal_status = "auth_failed"
-                fatal_error = str(exc)[:240]
+                fatal_error = self._session.sanitize_diagnostic(str(exc))[:240]
                 break
             except PiholeRateLimitError as exc:
                 fatal_status = "rate_limited"
-                fatal_error = str(exc)[:240]
-                retry_after_s = round(exc.retry_after_s, 1)
+                fatal_error = self._session.sanitize_diagnostic(str(exc))[:240]
+                retry_after_s = round(min(DEFAULT_BACKOFF_MAX_S, max(0.0, exc.retry_after_s)), 1)
                 break
             except PiholeUnreachableError as exc:
+                sanitized = self._session.sanitize_diagnostic(str(exc))
                 # If the very first endpoint cannot connect, abort early as unreachable;
                 # otherwise record per-endpoint partial error and continue.
                 if not payloads:
                     fatal_status = "unreachable"
-                    fatal_error = str(exc)[:240]
+                    fatal_error = sanitized[:240]
                     break
-                endpoint_errors[key] = str(exc)[:200]
+                endpoint_errors[key] = sanitized[:200]
+                continue
+            if not _pihole_payload_valid(key, payload):
+                sanitized = f"invalid Pi-hole {key} response schema"
+                if not payloads and key in ("dns_hosts",):
+                    fatal_status = "unreachable"
+                    fatal_error = sanitized
+                    break
+                endpoint_errors[key] = sanitized
+                continue
+            payloads[key] = payload
 
+        pinned_at = self._session.tls_pinned_at
+        if pinned_at:
+            note = f"TOFU TLS pin captured at {pinned_at}"
+            if note not in warnings:
+                warnings.append(note)
         finished = utc_now_iso()
         if fatal_status is not None:
             resolver_obs = ResolverStatusObservation(
@@ -1661,9 +2147,12 @@ class PiholeV6Provider(DnsProvider):
                 "instanceId": self._instance_id,
                 "url": self._base_url,
                 "warnings": warnings,
+                "dnsRecordCoverage": {"complete": False, "failedEndpoints": sorted(_PIHOLE_DNS_RECORD_ENDPOINTS), "validated": False},
             }
             if retry_after_s is not None:
                 meta["retryAfterSec"] = retry_after_s
+            if pinned_at:
+                meta["tlsPinnedAt"] = pinned_at
             return ObservationBatch(
                 source_id=self.source_id,
                 provider_kind=self.provider_kind,
@@ -1770,10 +2259,33 @@ class PiholeV6Provider(DnsProvider):
         observations.insert(0, resolver_obs)
 
         error_summary = (
-            "; ".join(f"{k}: {v}" for k, v in sorted(endpoint_errors.items()))[:240]
+            self._session.sanitize_diagnostic(
+                "; ".join(f"{k}: {v}" for k, v in sorted(endpoint_errors.items()))
+            )[:240]
             if endpoint_errors
             else None
         )
+        failed_dns = sorted(k for k in endpoint_errors if k in _PIHOLE_DNS_RECORD_ENDPOINTS)
+        metadata_out: dict[str, Any] = {
+            "instanceId": self._instance_id,
+            "url": self._base_url,
+            "blocking": blocking_state,
+            "blockingTimerSec": blocking_timer,
+            "stats": stats_meta,
+            "warnings": warnings,
+            "endpointErrors": endpoint_errors,
+            "capabilityCoverage": {
+                key: {"ok": key not in endpoint_errors, "error": endpoint_errors.get(key)}
+                for key, _, _ in endpoints
+            },
+            "dnsRecordCoverage": {
+                "complete": not failed_dns,
+                "failedEndpoints": failed_dns,
+                "validated": True,
+            },
+        }
+        if pinned_at:
+            metadata_out["tlsPinnedAt"] = pinned_at
         return ObservationBatch(
             source_id=self.source_id,
             provider_kind=self.provider_kind,
@@ -1783,15 +2295,7 @@ class PiholeV6Provider(DnsProvider):
             capabilities=self.capabilities,
             error=error_summary,
             observations=tuple(observations),
-            metadata={
-                "instanceId": self._instance_id,
-                "url": self._base_url,
-                "blocking": blocking_state,
-                "blockingTimerSec": blocking_timer,
-                "stats": stats_meta,
-                "warnings": warnings,
-                "endpointErrors": endpoint_errors,
-            },
+            metadata=metadata_out,
         )
 
 
@@ -1812,6 +2316,22 @@ def build_pihole_providers(
                 continue
             parsed_host = urllib.parse.urlparse(raw_url).hostname or f"instance{idx + 1}"
             inst_id = sanitize_plain_text(item.get("id") or item.get("instanceId") or item.get("name") or parsed_host)
+            raw_fp = str(item.get("fingerprint") or item.get("sha256") or "").strip()
+            fp = normalize_fingerprint(raw_fp) if raw_fp else None
+            if raw_fp and not fp:
+                raise ValueError(f"invalid Pi-hole TLS SHA-256 fingerprint for instance {inst_id!r}")
+            timeout_raw = item.get("timeoutSec")
+            timeout_s = float(timeout_raw) if timeout_raw is not None else DEFAULT_TIMEOUT_S
+            if not math.isfinite(timeout_s) or timeout_s <= 0:
+                raise ValueError(f"invalid timeoutSec for Pi-hole instance {inst_id!r}")
+            max_resp_raw = item.get("maxResponseBytes")
+            max_resp = int(max_resp_raw) if max_resp_raw is not None else DEFAULT_MAX_RESPONSE_BYTES
+            max_dev_raw = item.get("maxDevices")
+            max_dev = int(max_dev_raw) if max_dev_raw is not None else DEFAULT_MAX_DEVICES
+            max_addr_raw = item.get("maxAddresses")
+            max_addr = int(max_addr_raw) if max_addr_raw is not None else DEFAULT_MAX_ADDRESSES
+            if max_resp <= 0 or max_dev <= 0 or max_addr <= 0:
+                raise ValueError(f"invalid HTTP/query limits for Pi-hole instance {inst_id!r}")
             cfg = PiholeInstanceConfig(
                 instance_id=inst_id,
                 url=raw_url,
@@ -1820,11 +2340,14 @@ def build_pihole_providers(
                 dns_port=int(item.get("dnsPort") or item.get("port") or 53),
                 source_id=sanitize_plain_text(item.get("sourceId")) or None,
                 ca_file=sanitize_plain_text(item.get("ca") or item.get("caFile")) or None,
-                fingerprint=normalize_fingerprint(str(item.get("fingerprint") or item.get("sha256") or "")) or None,
-                tofu=bool(item.get("tofu", True)),
+                fingerprint=fp,
+                tofu=bool(item.get("tofu", False)),
                 secrets_path=secrets_path,
                 tls_pin_path=tls_pin_path,
-                timeout_s=float(item.get("timeoutSec") or DEFAULT_TIMEOUT_S),
+                timeout_s=timeout_s,
+                max_response_bytes=max_resp,
+                max_devices=max_dev,
+                max_addresses=max_addr,
                 default_domain=normalize_fqdn(item.get("domain") or item.get("defaultDomain")) or None,
             )
         else:

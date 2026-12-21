@@ -1,0 +1,187 @@
+import QtQuick
+import QtTest
+import qs.Ui as Ui
+import qs.Commons as Commons
+import "plugin" as Plugin
+import "plugin/model" as Model
+import "plugin/sources" as Sources
+
+Item {
+    id: host
+    width: 700
+    height: 700
+    property int refreshes: 0
+    readonly property string demo: "FIXTURE"
+    readonly property string localOnly: "LOCAL_ONLY"
+    readonly property string allStatuses: "ALL_STATUSES"
+    readonly property string emptySnapshot: "EMPTY_SNAPSHOT"
+
+    Model.SnapshotStore {
+        id: store
+    }
+    Model.NavigationState {
+        id: nav
+        onClosePanelRequested: host.refreshes = -1
+    }
+    Model.CollectorBridge {
+        id: bridge
+        pluginDir: "/fake"
+        stateDir: ""
+        onRefreshRequested: host.refreshes++
+    }
+    Commons.Translations {
+        id: catalog
+    }
+    Ui.PanelKeyCatcher {
+        id: keyCatcher
+        anchors.fill: parent
+        blocked: false
+        onMoveRequested: function(dx, dy) {
+            view.stepSelection(dy || dx)
+        }
+        onActivateRequested: function(modifiers) {
+            const _unused = modifiers
+            view.activateSelection()
+        }
+        onCloseRequested: nav.back()
+
+        Sources.SourcesView {
+            id: view
+            anchors.fill: parent
+            store: store
+            navigation: nav
+            bridge: bridge
+            strings: catalog
+            fontFamily: "sans-serif"
+        }
+    }
+
+    TestCase {
+        name: "SourcesView"
+        when: windowShown
+
+        function rowById(id) {
+            for (let i = 0; i < view.sourceRows.length; i++) {
+                if (String(view.sourceRows[i].id) === String(id)) return view.sourceRows[i]
+            }
+            return null
+        }
+
+        function test_01_demo_fixture_rendering_and_navigation() {
+            verify(store.applyRaw(host.demo, true))
+            compare(store.coverageList.length, 4)
+            compare(view.sourceRows.length, 4)
+            compare(view.showOnboarding, false)
+
+            const local = rowById("local:network")
+            verify(local !== null)
+            compare(local.providerKind, "network")
+            compare(local.kindLabel, "Network")
+            compare(local.statusMark, "reachable")
+            compare(local.counts.hosts, 13)
+            verify(local.countSummary.indexOf("13 hosts") !== -1)
+            verify(local.capabilitiesText.indexOf("interfaces") !== -1)
+
+            const suji = rowById("pihole:suji")
+            verify(suji !== null)
+            compare(suji.name, "Pi-hole · suji")
+            compare(suji.kindLabel, "DNS")
+            compare(suji.counts.records, 11)
+            compare(suji.counts.resolvers, 1)
+            compare(suji.latencyMs, 1.4)
+            compare(suji.safeError, "")
+
+            const caddy = rowById("caddy:yanagiba")
+            verify(caddy !== null)
+            compare(caddy.kindLabel, "Proxy")
+            compare(caddy.counts.routes, 3)
+
+            nav.select("pihole:suji", "source", false)
+            view.stepSelection(1)
+            compare(nav.selectedId, "pihole:aka")
+            compare(nav.selectedKind, "source")
+            view.activateSelection()
+            verify(nav.inspectorOpen)
+            nav.back()
+            verify(!nav.inspectorOpen)
+            compare(host.refreshes, 0)
+        }
+
+        function test_02_local_only_show_onboarding() {
+            verify(store.applyRaw(host.localOnly, true))
+            compare(view.sourceRows.length, 1)
+            compare(view.sourceRows[0].id, "local:network")
+            compare(view.sourceRows[0].statusMark, "reachable")
+            compare(view.showOnboarding, true)
+        }
+
+        function test_03_all_kinds_statuses_and_safe_error_codes() {
+            verify(store.applyRaw(host.allStatuses, true))
+            compare(view.sourceRows.length, 8)
+            compare(view.showOnboarding, false)
+
+            compare(rowById("pihole:suji").statusMark, "reachable")
+            compare(rowById("adguard:main").statusMark, "degraded")
+            compare(rowById("technitium:dns").statusMark, "degraded")
+            compare(rowById("caddy:yanagiba").statusMark, "down")
+            compare(rowById("unifi:home").statusMark, "down")
+            compare(rowById("cloudflare:main").statusMark, "muted")
+            compare(rowById("modal:main").statusMark, "muted")
+            compare(rowById("local:network").kindLabel, "Network")
+
+            compare(rowById("adguard:main").providerKind, "dns")
+            compare(rowById("caddy:yanagiba").providerKind, "proxy")
+            compare(rowById("unifi:home").providerKind, "network")
+            compare(rowById("cloudflare:main").providerKind, "external")
+            compare(rowById("adguard:main").latencyMs, 2.5)
+
+            const caddy = rowById("caddy:yanagiba")
+            compare(caddy.safeError, "ProviderUnreachable")
+            verify(caddy.safeError.indexOf("AKIA") === -1)
+            verify(caddy.safeError.indexOf("stderr") === -1)
+            const unifi = rowById("unifi:home")
+            compare(unifi.safeError, "ProviderAuthError")
+            verify(unifi.safeError.indexOf("SUPERSECRET") === -1)
+            compare(rowById("technitium:dns").safeError, "ProviderTimeout")
+            compare(rowById("adguard:main").safeError, "timeout")
+        }
+
+        function test_04_empty_loaded_snapshot_and_setup_guide_state() {
+            verify(store.applyRaw(host.emptySnapshot, true))
+            compare(view.sourceRows.length, 0)
+            compare(view.showOnboarding, true)
+            view.setupGuideOpen = true
+            verify(view.setupGuideOpen)
+            view.setupGuideOpen = false
+            verify(!view.setupGuideOpen)
+        }
+
+        function test_05_keyboard_navigation_expand_and_escape_collapse() {
+            verify(store.applyRaw(host.demo, true))
+            nav.select("", "", false)
+            nav.inspectorOpen = false
+            nav.activeView = "sources"
+            keyCatcher.forceActiveFocus()
+            wait(20)
+            keyClick(Qt.Key_J)
+            compare(nav.selectedId, "local:network")
+            keyClick(Qt.Key_J)
+            compare(nav.selectedId, "pihole:suji")
+            keyClick(Qt.Key_K)
+            compare(nav.selectedId, "local:network")
+            keyClick(Qt.Key_Down)
+            compare(nav.selectedId, "pihole:suji")
+            keyClick(Qt.Key_Return)
+            verify(nav.inspectorOpen)
+            keyClick(Qt.Key_Space)
+            verify(!nav.inspectorOpen)
+            keyClick(Qt.Key_Space)
+            verify(nav.inspectorOpen)
+            keyClick(Qt.Key_Escape)
+            verify(!nav.inspectorOpen)
+            compare(host.refreshes, 0)
+            keyClick(Qt.Key_Up)
+            compare(nav.selectedId, "local:network")
+        }
+    }
+}

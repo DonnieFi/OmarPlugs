@@ -4,16 +4,19 @@ import qs.Commons as Commons
 import "../model/Format.js" as Format
 
 // Second line of the two-line header strip: independent DNS resolver latencies
-// and comparison status (agree / drift / comparison paused).
+// and honest comparison status (never claims "names agree" without comparison
+// evidence). Constrains chip widths so long resolver names never clip.
 Item {
     id: root
 
     required property var resolvers
     required property Commons.Translations strings
     property int recordCount: 0
+    property int agreedOwnerCount: 0
     property int dnsDiffCount: 0
+    property bool hasDnsComparison: false
     property string selectedResolverId: ""
-    property string fontFamily: Commons.Style.font.family
+    property string fontFamily: theme.fontFamily
 
     signal resolverSelected(string resolverId)
     signal discrepanciesSelected()
@@ -39,12 +42,18 @@ Item {
             return root.strings.tn("resolver.differs", root.dnsDiffCount, "%1 differences")
                 .arg(Commons.I18n.formatNumber(root.dnsDiffCount))
         }
-        if (root.resolverList.length >= 2 && root.recordCount > 0) {
-            return root.strings.tn("resolver.agree", root.recordCount, "%1 names agree")
-                .arg(Commons.I18n.formatNumber(root.recordCount))
+        if (root.hasDnsComparison && root.resolverList.length >= 2) {
+            const nameCount = root.agreedOwnerCount
+            if (nameCount > 0) {
+                return root.strings.tn("resolver.agree", nameCount, "%1 names agree")
+                    .arg(Commons.I18n.formatNumber(nameCount))
+            }
+        }
+        if (root.resolverList.length >= 2 && root.recordCount > 0 && !root.hasDnsComparison) {
+            return root.strings.t("resolver.notCompared", "Not yet compared")
         }
         if (root.recordCount > 0) {
-            return root.strings.tn("resolver.localNames", root.recordCount, "%1 local names")
+            return root.strings.tn("resolver.records", root.recordCount, "%1 records")
                 .arg(Commons.I18n.formatNumber(root.recordCount))
         }
         return ""
@@ -56,7 +65,7 @@ Item {
     visible: root.hasResolvers || root.dnsDiffCount > 0
     implicitHeight: visible
         ? (wrapVerdict
-            ? (resolversFlow.implicitHeight + Commons.Style.spacing.sm + verdictBox.implicitHeight)
+            ? (resolversFlow.implicitHeight + theme.spacingSm + verdictBox.implicitHeight)
             : Math.max(Commons.Style.space(24), resolversFlow.implicitHeight, verdictBox.implicitHeight))
         : 0
 
@@ -68,14 +77,14 @@ Item {
         width: root.wrapVerdict
             ? parent.width
             : Math.max(0, parent.width - verdictBox.implicitWidth - Commons.Style.space(16))
-        spacing: Commons.Style.space(14)
+        spacing: Commons.Style.space(12)
 
         Text {
             text: root.strings.t("resolver.heading", "DNS")
             textFormat: Text.PlainText
             color: theme.subtle
             font.family: root.fontFamily
-            font.pixelSize: Commons.Style.font.bodySmall
+            font.pixelSize: theme.fontBodySmall
             font.bold: true
             height: Commons.Style.space(22)
             verticalAlignment: Text.AlignVCenter
@@ -97,7 +106,12 @@ Item {
                     ? root.strings.t("resolver.noResponse", "No response")
                     : Format.formatRtt(modelData.rttMs)
 
-                width: chipRow.implicitWidth + Commons.Style.spacing.lg * 2
+                readonly property real maxChipWidth: Math.max(0, Math.min(Commons.Style.space(300), resolversFlow.width))
+                readonly property real desiredWidth: chipMark.width + nameLabel.implicitWidth
+                    + (rttLabel !== "" ? (rttText.implicitWidth + theme.spacingMd) : 0)
+                    + theme.spacingMd + theme.spacingLg * 2
+
+                width: Math.min(maxChipWidth, desiredWidth)
                 height: Commons.Style.space(22)
                 radius: Commons.Style.cornerRadius
                 color: chipMouse.containsMouse
@@ -114,36 +128,52 @@ Item {
 
                 Row {
                     id: chipRow
-                    anchors.centerIn: parent
-                    spacing: Commons.Style.spacing.md
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: theme.spacingLg
+                    anchors.rightMargin: theme.spacingLg
+                    spacing: theme.spacingMd
 
                     StatusMark {
+                        id: chipMark
+                        selected: resolverChip.isSelected
                         anchors.verticalCenter: parent.verticalCenter
                         status: resolverChip.resStatus
                         size: Commons.Style.space(7)
-                        paperColor: theme.paper
-                        inkColor: theme.ink
-                        accentColor: theme.accent
+                        strings: root.strings
                     }
 
                     Text {
+                        id: nameLabel
                         anchors.verticalCenter: parent.verticalCenter
+                        width: Math.min(
+                            implicitWidth,
+                            Math.max(
+                                0,
+                                chipRow.width - chipMark.width - theme.spacingMd
+                                    - (rttText.visible ? (rttText.implicitWidth + theme.spacingMd) : 0)
+                            )
+                        )
+                        elide: Text.ElideRight
                         text: resolverChip.resName
                         textFormat: Text.PlainText
-                        color: resolverChip.isSelected ? theme.accent : theme.ink
+                        color: resolverChip.isSelected ? theme.accentOnSelected : theme.ink
                         font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.bodySmall
+                        font.pixelSize: theme.fontBodySmall
                         font.bold: resolverChip.isSelected
                     }
 
                     Text {
-                        visible: resolverChip.rttLabel !== ""
+                        id: rttText
+                        visible: resolverChip.rttLabel !== "" && chipRow.width >= implicitWidth + Commons.Style.space(60)
                         anchors.verticalCenter: parent.verticalCenter
                         text: resolverChip.rttLabel
                         textFormat: Text.PlainText
-                        color: resolverChip.isDown ? theme.statusDown : theme.secondary
+                        color: resolverChip.isSelected ? theme.secondaryOnSelected
+                            : resolverChip.isDown ? theme.statusDown : theme.secondary
                         font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.bodySmall
+                        font.pixelSize: theme.fontBodySmall
                         font.features: ({ "tnum": 1 })
                     }
                 }
@@ -165,7 +195,7 @@ Item {
         anchors.right: root.wrapVerdict ? undefined : parent.right
         anchors.left: root.wrapVerdict ? parent.left : undefined
         anchors.top: root.wrapVerdict ? resolversFlow.bottom : undefined
-        anchors.topMargin: root.wrapVerdict ? Commons.Style.spacing.sm : 0
+        anchors.topMargin: root.wrapVerdict ? theme.spacingSm : 0
         anchors.verticalCenter: root.wrapVerdict ? undefined : parent.verticalCenter
         implicitWidth: verdictRow.implicitWidth
         implicitHeight: Commons.Style.space(22)
@@ -175,16 +205,14 @@ Item {
         Row {
             id: verdictRow
             anchors.verticalCenter: parent.verticalCenter
-            spacing: Commons.Style.spacing.sm
+            spacing: theme.spacingSm
 
             StatusMark {
                 visible: root.hasDrift || root.comparisonPaused
                 anchors.verticalCenter: parent.verticalCenter
                 status: root.hasDrift ? "drift" : "degraded"
                 size: Commons.Style.space(8)
-                paperColor: theme.paper
-                inkColor: theme.ink
-                accentColor: theme.accent
+                strings: root.strings
             }
 
             Text {
@@ -193,7 +221,7 @@ Item {
                 textFormat: Text.PlainText
                 color: (root.hasDrift || root.comparisonPaused) ? theme.statusCaution : theme.secondary
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.bodySmall
+                font.pixelSize: theme.fontBodySmall
                 font.bold: root.hasDrift && verdictMouse.containsMouse
                 font.features: ({ "tnum": 1 })
             }

@@ -279,79 +279,38 @@ function filterRoutes(routes, query, filterMode) {
     return out
 }
 
-// Unified discriminated row list for LedgerView so dangling DNS records
-// (e.g. oldbox.lan) and DNS discrepancies (e.g. media.lan) are always
-// discoverable alongside hosts under All, Attention, and DNS filters.
-function buildLedgerEntries(hosts, records, dnsDiffs, routes, query, filterMode, recordsByHost, routesByHost, incidentsBySubjectId, diffsByOwner) {
-    const mode = String(filterMode || "all")
+// Explicit row kinds keep discrepancies and unlinked records reachable
+// even when the collector cannot associate an owner with a host.
+function buildLedgerEntries(hosts, records, dnsDiffs, routes, query, filterMode,
+                            recordsByHost, routesByHost, incidentsBySubjectId, diffsByOwner, resolvers) {
+    const mode = filterMode || "all"
     const tokens = normalizeQuery(query)
     const rows = []
-
-    const matchedHosts = filterHosts(hosts, tokens, mode, recordsByHost, routesByHost, incidentsBySubjectId)
-    for (let i = 0; i < matchedHosts.length; i++) {
-        const h = matchedHosts[i]
-        rows.push({
-            rowKind: "host",
-            id: h.id,
-            host: h,
-            diff: null,
-            record: null,
-            route: null
-        })
+    function append(kind, entity) {
+        const row = { rowKind: kind, id: entity.id }
+        row[kind] = entity
+        rows.push(row)
     }
 
-    // Surface DNS discrepancies (effective drift, dangling A/CNAME) directly when
-    // viewing All, Attention, or DNS so dangling owners with no host are never hidden.
+    for (const host of filterHosts(hosts, tokens, mode, recordsByHost, routesByHost, incidentsBySubjectId)) {
+        append("host", host)
+    }
     if (mode === "all" || mode === "attention" || mode === "dns") {
-        const diffList = Array.isArray(dnsDiffs) ? dnsDiffs : []
         const seenDiffOwner = Object.create(null)
-        for (let i = 0; i < diffList.length; i++) {
-            const df = diffList[i]
-            if (!df || df.kind === "agree") continue
-            if (!matchesDnsDiff(df, tokens)) continue
-            seenDiffOwner[String(df.owner || "").toLowerCase()] = true
-            rows.push({
-                rowKind: "diff",
-                id: df.id,
-                host: null,
-                diff: df,
-                record: null,
-                route: null
-            })
+        for (const diff of dnsDiffs || []) {
+            if (!diff || diff.kind === "agree" || !matchesDnsDiff(diff, tokens)) continue
+            seenDiffOwner[diff.owner] = true
+            append("diff", diff)
         }
-
-        // Also surface unattached dangling DNS records not already covered by a diff row.
-        const recList = filterRecords(records, tokens, mode, diffsByOwner)
-        for (let i = 0; i < recList.length; i++) {
-            const rec = recList[i]
-            if (rec.hostId && mode === "all" && !tokens.length) continue
-            const ownerKey = String(rec.owner || "").toLowerCase()
-            if (mode === "attention" && seenDiffOwner[ownerKey]) continue
-            rows.push({
-                rowKind: "record",
-                id: rec.id,
-                host: null,
-                diff: null,
-                record: rec,
-                route: null
-            })
+        for (const record of filterRecords(records, tokens, mode, diffsByOwner)) {
+            if (mode === "attention" && seenDiffOwner[record.owner]) continue
+            append("record", record)
+        }
+        for (const resolver of resolvers || []) {
+            if (mode === "attention" && resolver.status === "reachable") continue
+            if (matchesResolver(resolver, tokens)) append("resolver", resolver)
         }
     }
-
-    if (mode === "routes" || mode === "attention" || mode === "all") {
-        const matchedRoutes = filterRoutes(routes, tokens, mode)
-        for (let i = 0; i < matchedRoutes.length; i++) {
-            const rt = matchedRoutes[i]
-            rows.push({
-                rowKind: "route",
-                id: rt.id,
-                host: null,
-                diff: null,
-                record: null,
-                route: rt
-            })
-        }
-    }
-
+    for (const route of filterRoutes(routes, tokens, mode)) append("route", route)
     return rows
 }

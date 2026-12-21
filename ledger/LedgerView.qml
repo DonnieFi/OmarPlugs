@@ -8,8 +8,8 @@ import "../model/Format.js" as Format
 import "../model/Search.js" as Search
 
 // Phase 5 live shell for Destination 2 (Hosts & DNS):
-// Native Ui.FilterInput + Ui.ButtonGroup category tabs + aligned tabular live
-// host rows + inline expandable detail drawer, ready for Phase 6 expansion.
+// Native Ui.FilterInput + Ui.ButtonGroup category tabs + discriminated tabular
+// ledger rendering hosts, DNS discrepancies, dangling records, and routes.
 Item {
     id: root
 
@@ -18,16 +18,22 @@ Item {
     required property LanarchyModel.CollectorBridge bridge
     required property Commons.Translations strings
     property bool panelOpen: false
-    property string fontFamily: Commons.Style.font.family
+    property string fontFamily: theme.fontFamily
 
     LanarchyUi.Theme { id: theme }
 
-    readonly property var filteredHosts: Search.filterHosts(
+    readonly property var ledgerEntries: Search.buildLedgerEntries(
         root.store.hosts,
+        root.store.records,
+        root.store.dnsDiffs,
+        root.store.routes,
         root.navigation.filterText,
         root.navigation.filterMode,
         root.store.recordsByHostId,
-        root.store.routesByHostId
+        root.store.routesByHostId,
+        root.store.incidentsBySubjectId,
+        root.store.diffsByOwner,
+        root.store.resolvers
     )
 
     readonly property var filterOptions: [
@@ -42,28 +48,36 @@ Item {
     readonly property bool showRates: root.width >= Commons.Style.space(860)
     readonly property bool compactRow: root.width < Commons.Style.space(640)
 
+    Binding {
+        target: root.navigation
+        property: "filterFocused"
+        value: filterInput.activeFocus
+    }
+
     function focusFilter() {
-        filterInput.forceActiveFocus()
+        if (root.visible && root.panelOpen) filterInput.forceActiveFocus()
     }
 
     function stepSelection(delta) {
-        if (root.filteredHosts.length === 0) return
+        if (root.ledgerEntries.length === 0) return
         let idx = -1
-        for (let i = 0; i < root.filteredHosts.length; i++) {
-            if (root.filteredHosts[i].id === root.navigation.selectedId) {
+        for (let i = 0; i < root.ledgerEntries.length; i++) {
+            if (root.ledgerEntries[i].id === root.navigation.selectedId) {
                 idx = i
                 break
             }
         }
-        const next = idx < 0 ? 0 : Math.max(0, Math.min(root.filteredHosts.length - 1, idx + delta))
-        root.navigation.select(root.filteredHosts[next].id, "host", root.navigation.inspectorOpen)
-        hostList.positionViewAtIndex(next, ListView.Contain)
+        const next = idx < 0 ? 0 : Math.max(0, Math.min(root.ledgerEntries.length - 1, idx + delta))
+        const entry = root.ledgerEntries[next]
+        root.navigation.select(entry.id, entry.rowKind, root.navigation.inspectorOpen)
+        entryList.positionViewAtIndex(next, ListView.Contain)
     }
 
     function activateSelection() {
-        if (root.filteredHosts.length === 0) return
-        if (!root.navigation.selectedId) {
-            root.navigation.select(root.filteredHosts[0].id, "host", true)
+        if (root.ledgerEntries.length === 0) return
+        if (!root.ledgerEntries.some(function(row) { return row.id === root.navigation.selectedId })) {
+            const first = root.ledgerEntries[0]
+            root.navigation.select(first.id, first.rowKind, true)
             return
         }
         root.navigation.inspectorOpen = !root.navigation.inspectorOpen
@@ -78,11 +92,11 @@ Item {
         }
     }
 
-    implicitHeight: Commons.Style.space(520)
+    implicitHeight: Commons.Style.space(480)
 
     Column {
         anchors.fill: parent
-        spacing: Commons.Style.spacing.lg
+        spacing: theme.spacingLg
 
         // Filter bar: native Ui.FilterInput inside subtle BorderSurface.
         Ui.BorderSurface {
@@ -104,7 +118,6 @@ Item {
                         root.navigation.back()
                         event.accepted = true
                     } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                        root.navigation.filterFocused = false
                         root.navigation.restorePanelFocusRequested()
                         event.accepted = true
                     } else if (event.key === Qt.Key_Down) {
@@ -120,45 +133,45 @@ Item {
             Text {
                 id: slashPrefix
                 anchors.left: parent.left
-                anchors.leftMargin: Commons.Style.spacing.rowPaddingX
+                anchors.leftMargin: theme.spacingRowPaddingX
                 anchors.verticalCenter: parent.verticalCenter
                 text: "/"
                 textFormat: Text.PlainText
-                color: filterInput.activeFocus ? theme.accent : theme.subtle
+                color: filterInput.activeFocus ? theme.accentText : theme.subtle
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.body
+                font.pixelSize: theme.fontBody
                 font.bold: true
             }
 
             Text {
                 visible: filterInput.text === ""
                 anchors.left: slashPrefix.right
-                anchors.leftMargin: Commons.Style.spacing.lg
+                anchors.leftMargin: theme.spacingLg
                 anchors.right: parent.right
-                anchors.rightMargin: Commons.Style.spacing.rowPaddingX
+                anchors.rightMargin: theme.spacingRowPaddingX
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.strings.t("ledger.filterPlaceholder", "Filter hosts, addresses, MACs, DNS names, or routes… (/)")
                 textFormat: Text.PlainText
                 color: theme.subtle
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.body
+                font.pixelSize: theme.fontBody
                 elide: Text.ElideRight
             }
 
             Ui.FilterInput {
                 id: filterInput
+                focus: false
                 anchors.left: slashPrefix.right
-                anchors.leftMargin: Commons.Style.spacing.lg
+                anchors.leftMargin: theme.spacingLg
                 anchors.right: parent.right
-                anchors.rightMargin: Commons.Style.spacing.rowPaddingX
+                anchors.rightMargin: theme.spacingRowPaddingX
                 anchors.verticalCenter: parent.verticalCenter
                 keyHandler: filterKeyHandler
                 text: root.navigation.filterText
                 color: theme.ink
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.body
+                font.pixelSize: theme.fontBody
                 onTextEdited: root.navigation.filterText = text
-                onActiveFocusChanged: root.navigation.filterFocused = activeFocus
             }
         }
 
@@ -170,7 +183,7 @@ Item {
             background: "transparent"
             accent: theme.accent
             fontFamily: root.fontFamily
-            fontSize: Commons.Style.font.bodySmall
+            fontSize: theme.fontBodySmall
             focusable: false
             onChanged: function(nextMode) {
                 root.navigation.filterMode = nextMode
@@ -179,7 +192,7 @@ Item {
 
         // Fixed-column table header (hidden on narrow stacked rows).
         Item {
-            visible: !root.compactRow && root.filteredHosts.length > 0
+            visible: !root.compactRow && root.ledgerEntries.length > 0
             width: parent.width
             height: Commons.Style.space(22)
 
@@ -196,7 +209,7 @@ Item {
                 textFormat: Text.PlainText
                 color: theme.subtle
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.caption
+                font.pixelSize: theme.fontCaption
                 font.bold: true
             }
 
@@ -204,7 +217,7 @@ Item {
                 id: hdrTx
                 visible: root.showRates
                 anchors.right: parent.right
-                anchors.rightMargin: Commons.Style.spacing.lg
+                anchors.rightMargin: theme.spacingLg
                 anchors.verticalCenter: parent.verticalCenter
                 width: parent.rateW
                 horizontalAlignment: Text.AlignRight
@@ -212,7 +225,7 @@ Item {
                 textFormat: Text.PlainText
                 color: theme.subtle
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.caption
+                font.pixelSize: theme.fontCaption
                 font.bold: true
             }
 
@@ -228,14 +241,14 @@ Item {
                 textFormat: Text.PlainText
                 color: theme.subtle
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.caption
+                font.pixelSize: theme.fontCaption
                 font.bold: true
             }
 
             Text {
                 id: hdrRtt
                 anchors.right: root.showRates ? hdrRx.left : parent.right
-                anchors.rightMargin: root.showRates ? Commons.Style.space(12) : Commons.Style.spacing.lg
+                anchors.rightMargin: root.showRates ? Commons.Style.space(12) : theme.spacingLg
                 anchors.verticalCenter: parent.verticalCenter
                 width: parent.rttW
                 horizontalAlignment: Text.AlignRight
@@ -243,7 +256,7 @@ Item {
                 textFormat: Text.PlainText
                 color: theme.subtle
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.caption
+                font.pixelSize: theme.fontCaption
                 font.bold: true
             }
 
@@ -258,7 +271,7 @@ Item {
                 textFormat: Text.PlainText
                 color: theme.subtle
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.caption
+                font.pixelSize: theme.fontCaption
                 font.bold: true
             }
 
@@ -272,20 +285,20 @@ Item {
                 textFormat: Text.PlainText
                 color: theme.subtle
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.caption
+                font.pixelSize: theme.fontCaption
                 font.bold: true
             }
         }
 
         Ui.PanelSeparator {
-            visible: root.filteredHosts.length > 0
+            visible: root.ledgerEntries.length > 0
             width: parent.width
             foreground: theme.ink
         }
 
         // Empty states.
         LanarchyUi.EmptyState {
-            visible: root.filteredHosts.length === 0
+            visible: root.ledgerEntries.length === 0
             width: parent.width
             title: root.navigation.filterText !== "" || root.navigation.filterMode !== "all"
                 ? root.strings.t("ledger.emptyFilterTitle", "No matching records")
@@ -312,27 +325,85 @@ Item {
 
         // Virtualised tabular ledger list with single inline expandable drawer.
         ListView {
-            id: hostList
-            visible: root.filteredHosts.length > 0
+            id: entryList
+            visible: root.ledgerEntries.length > 0
             width: parent.width
-            height: Math.max(Commons.Style.space(180), parent.height - y)
+            height: Math.max(0, parent.height - y)
             clip: true
-            spacing: Commons.Style.spacing.xxs
+            spacing: theme.spacingXxs
             boundsBehavior: Flickable.StopAtBounds
-            model: root.filteredHosts
+            model: root.ledgerEntries
 
             delegate: Column {
                 id: rowWrapper
                 required property var modelData
 
+                readonly property string rowKind: String(modelData.rowKind || "host")
+                readonly property var hostObj: modelData.host || null
+                readonly property var diffObj: modelData.diff || null
+                readonly property var recObj: modelData.record || null
+                readonly property var resolverObj: modelData.resolver || null
+                readonly property var routeObj: modelData.route || null
+
                 readonly property bool isSelected: root.navigation.selectedId === modelData.id
                 readonly property bool expanded: isSelected && root.navigation.inspectorOpen
-                readonly property var hostRecords: root.store.recordsForHost(modelData.id)
-                readonly property var hostRoutes: root.store.routesForHost(modelData.id)
-                readonly property int dnsCount: Math.max(hostRecords.length, modelData.dnsNames ? modelData.dnsNames.length : 0)
-                readonly property var hostHistory: root.store.historyFor(modelData.id)
+                readonly property var hostRecords: hostObj ? root.store.recordsForHost(hostObj.id) : []
+                readonly property var hostRoutes: hostObj ? root.store.routesForHost(hostObj.id) : []
+                readonly property int dnsCount: hostObj
+                    ? hostObj.dnsNames.length
+                    : 0
+                readonly property var hostHistory: hostObj ? root.store.historyFor(hostObj.id) : null
 
-                width: hostList.width
+                readonly property string rowStatus: {
+                    if (resolverObj) return resolverObj.status
+                    if (rowKind === "host" && hostObj) return hostObj.isNew ? "new" : String(hostObj.status || "unknown")
+                    if (rowKind === "diff") return "drift"
+                    if (rowKind === "record" && recObj) return recObj.dangling ? "degraded" : "observed"
+                    if (rowKind === "route" && routeObj) return String(routeObj.status || "observed")
+                    return "unknown"
+                }
+
+                readonly property string primaryTitle: {
+                    if (resolverObj) return resolverObj.name || resolverObj.address || resolverObj.id
+                    if (rowKind === "host" && hostObj) return String(hostObj.displayName || hostObj.id || "")
+                    if (rowKind === "diff" && diffObj) return String(diffObj.owner || diffObj.id || "")
+                    if (rowKind === "record" && recObj) return String(recObj.owner || recObj.id || "")
+                    if (rowKind === "route" && routeObj) return String(routeObj.label || routeObj.id || "")
+                    return ""
+                }
+
+                readonly property string addressColumnText: {
+                    if (resolverObj) return resolverObj.address || ""
+                    if (rowKind === "host" && hostObj) return String(hostObj.primaryIp || "")
+                    if (rowKind === "record" && recObj) return String(recObj.value || "")
+                    if (rowKind === "diff" && diffObj) return String(diffObj.kind || "")
+                    if (rowKind === "route" && routeObj) {
+                        return routeObj.upstreams && routeObj.upstreams.length > 0
+                            ? String(routeObj.upstreams[0].dial || "")
+                            : ""
+                    }
+                    return ""
+                }
+
+                readonly property string dnsColumnText: {
+                    if (resolverObj) return root.strings.t("ledger.resolverBadge", "Resolver")
+                    if (rowKind === "host" && hostObj) {
+                        return rowWrapper.dnsCount > 0
+                            ? root.strings.tn("ledger.dnsCount", rowWrapper.dnsCount, "%1 names")
+                                .arg(Commons.I18n.formatNumber(rowWrapper.dnsCount))
+                            : ""
+                    }
+                    if (rowKind === "diff") return root.strings.t("ledger.diffBadge", "DNS diff")
+                    if (rowKind === "record" && recObj) {
+                        return recObj.dangling
+                            ? root.strings.t("ledger.danglingBadge", "No host")
+                            : String(recObj.type || "A")
+                    }
+                    if (rowKind === "route") return root.strings.t("ledger.routeBadge", "Route")
+                    return ""
+                }
+
+                width: entryList.width
 
                 Rectangle {
                     id: rowSurface
@@ -356,37 +427,36 @@ Item {
                         anchors.left: parent.left
                         anchors.top: parent.top
                         anchors.bottom: parent.bottom
-                        anchors.topMargin: Commons.Style.spacing.sm
-                        anchors.bottomMargin: Commons.Style.spacing.sm
+                        anchors.topMargin: theme.spacingSm
+                        anchors.bottomMargin: theme.spacingSm
                         width: Commons.Style.space(2)
-                        color: theme.accent
+                        color: theme.accentOnSelected
                     }
 
                     LanarchyUi.StatusMark {
                         id: rowMark
+                        selected: rowWrapper.isSelected
                         anchors.left: parent.left
                         anchors.leftMargin: Commons.Style.space(10)
                         anchors.verticalCenter: parent.verticalCenter
-                        status: rowWrapper.modelData.isNew ? "new" : String(rowWrapper.modelData.status || "unknown")
+                        status: rowWrapper.rowStatus
                         size: Commons.Style.space(8)
-                        paperColor: theme.paper
-                        inkColor: theme.ink
-                        accentColor: theme.accent
+                        strings: root.strings
                     }
 
                     Text {
                         id: txCell
                         visible: !root.compactRow && root.showRates
                         anchors.right: parent.right
-                        anchors.rightMargin: Commons.Style.spacing.lg
+                        anchors.rightMargin: theme.spacingLg
                         anchors.verticalCenter: parent.verticalCenter
                         width: Commons.Style.space(92)
                         horizontalAlignment: Text.AlignRight
-                        text: Format.formatBytesPerSec(rowWrapper.modelData.txBytesPerSec)
+                        text: rowWrapper.hostObj ? Format.formatBytesPerSec(rowWrapper.hostObj.txBytesPerSec) : ""
                         textFormat: Text.PlainText
-                        color: theme.secondary
+                        color: rowWrapper.isSelected ? theme.secondaryOnSelected : theme.secondary
                         font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.bodySmall
+                        font.pixelSize: theme.fontBodySmall
                         font.features: ({ "tnum": 1 })
                     }
 
@@ -398,26 +468,27 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         width: Commons.Style.space(92)
                         horizontalAlignment: Text.AlignRight
-                        text: Format.formatBytesPerSec(rowWrapper.modelData.rxBytesPerSec)
+                        text: rowWrapper.hostObj ? Format.formatBytesPerSec(rowWrapper.hostObj.rxBytesPerSec) : ""
                         textFormat: Text.PlainText
-                        color: theme.secondary
+                        color: rowWrapper.isSelected ? theme.secondaryOnSelected : theme.secondary
                         font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.bodySmall
+                        font.pixelSize: theme.fontBodySmall
                         font.features: ({ "tnum": 1 })
                     }
 
                     Text {
                         id: rttCell
                         anchors.right: (!root.compactRow && root.showRates) ? rxCell.left : parent.right
-                        anchors.rightMargin: (!root.compactRow && root.showRates) ? Commons.Style.space(12) : Commons.Style.spacing.lg
+                        anchors.rightMargin: (!root.compactRow && root.showRates) ? Commons.Style.space(12) : theme.spacingLg
                         anchors.verticalCenter: parent.verticalCenter
                         width: Commons.Style.space(76)
                         horizontalAlignment: Text.AlignRight
-                        text: Format.formatRtt(rowWrapper.modelData.rttMs)
+                        text: rowWrapper.resolverObj ? Format.formatRtt(rowWrapper.resolverObj.rttMs)
+                            : rowWrapper.hostObj ? Format.formatRtt(rowWrapper.hostObj.rttMs) : ""
                         textFormat: Text.PlainText
-                        color: theme.ink
+                        color: rowWrapper.isSelected ? theme.secondaryOnSelected : theme.ink
                         font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.bodySmall
+                        font.pixelSize: theme.fontBodySmall
                         font.features: ({ "tnum": 1 })
                     }
 
@@ -428,14 +499,16 @@ Item {
                         anchors.rightMargin: Commons.Style.space(12)
                         anchors.verticalCenter: parent.verticalCenter
                         width: Commons.Style.space(120)
-                        text: rowWrapper.dnsCount > 0
-                            ? root.strings.tn("ledger.dnsCount", rowWrapper.dnsCount, "%1 names")
-                                .arg(Commons.I18n.formatNumber(rowWrapper.dnsCount))
-                            : ""
+                        elide: Text.ElideRight
+                        text: rowWrapper.dnsColumnText
                         textFormat: Text.PlainText
-                        color: rowWrapper.modelData.hasDrift ? theme.statusCaution : theme.secondary
+                        color: (rowWrapper.rowKind === "diff"
+                            || (rowWrapper.hostObj && rowWrapper.hostObj.hasDrift)
+                            || (rowWrapper.recObj && rowWrapper.recObj.dangling))
+                            ? (rowWrapper.isSelected ? theme.cautionOnSelected : theme.statusCaution)
+                            : (rowWrapper.isSelected ? theme.secondaryOnSelected : theme.secondary)
                         font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.bodySmall
+                        font.pixelSize: theme.fontBodySmall
                         font.features: ({ "tnum": 1 })
                     }
 
@@ -446,41 +519,43 @@ Item {
                         anchors.rightMargin: Commons.Style.space(12)
                         anchors.verticalCenter: parent.verticalCenter
                         width: Commons.Style.space(146)
-                        text: String(rowWrapper.modelData.primaryIp || "")
+                        elide: Text.ElideRight
+                        text: rowWrapper.addressColumnText
                         textFormat: Text.PlainText
-                        color: theme.secondary
+                        color: rowWrapper.isSelected ? theme.secondaryOnSelected : theme.secondary
                         font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.body
+                        font.pixelSize: theme.fontBody
                         font.features: ({ "tnum": 1 })
                     }
 
                     Column {
                         anchors.left: rowMark.right
-                        anchors.leftMargin: Commons.Style.spacing.lg
+                        anchors.leftMargin: theme.spacingLg
                         anchors.right: root.compactRow ? rttCell.left : addrCell.left
                         anchors.rightMargin: Commons.Style.space(12)
                         anchors.verticalCenter: parent.verticalCenter
-                        spacing: Commons.Style.spacing.xxs
+                        spacing: theme.spacingXxs
 
                         Text {
                             width: parent.width
-                            text: String(rowWrapper.modelData.displayName || rowWrapper.modelData.id || "")
+                            text: rowWrapper.primaryTitle
                             textFormat: Text.PlainText
-                            color: rowWrapper.isSelected ? theme.accent : theme.ink
+                            color: rowWrapper.isSelected ? theme.accentOnSelected : theme.ink
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.body
+                            font.pixelSize: theme.fontBody
                             font.bold: rowWrapper.isSelected
                             elide: Text.ElideRight
                         }
 
                         Text {
-                            visible: root.compactRow && Boolean(rowWrapper.modelData.primaryIp)
+                            visible: root.compactRow && rowWrapper.addressColumnText !== ""
                             width: parent.width
-                            text: String(rowWrapper.modelData.primaryIp || "")
+                            elide: Text.ElideRight
+                            text: rowWrapper.addressColumnText
                             textFormat: Text.PlainText
-                            color: theme.secondary
+                            color: rowWrapper.isSelected ? theme.secondaryOnSelected : theme.secondary
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.caption
+                            font.pixelSize: theme.fontCaption
                             font.features: ({ "tnum": 1 })
                         }
                     }
@@ -494,13 +569,13 @@ Item {
                             if (rowWrapper.isSelected) {
                                 root.navigation.inspectorOpen = !root.navigation.inspectorOpen
                             } else {
-                                root.navigation.select(rowWrapper.modelData.id, "host", true)
+                                root.navigation.select(rowWrapper.modelData.id, rowWrapper.rowKind, true)
                             }
                         }
                     }
                 }
 
-                // Inline expandable drawer (only one open at a time).
+                // Inline expandable drawer (supports hosts, DNS diffs, records, and routes).
                 Rectangle {
                     visible: rowWrapper.expanded
                     width: parent.width
@@ -515,121 +590,223 @@ Item {
                         anchors.top: parent.top
                         anchors.margins: Commons.Style.space(12)
                         anchors.leftMargin: Commons.Style.space(28)
-                        spacing: Commons.Style.spacing.lg
+                        spacing: theme.spacingLg
 
-                        Flow {
+                        Text {
+                            visible: rowWrapper.resolverObj !== null
                             width: parent.width
-                            spacing: Commons.Style.space(16)
-
-                            Text {
-                                visible: Boolean(rowWrapper.modelData.primaryIp)
-                                text: String(rowWrapper.modelData.primaryIp || "")
-                                textFormat: Text.PlainText
-                                color: theme.ink
-                                font.family: root.fontFamily
-                                font.pixelSize: Commons.Style.font.bodySmall
-                                font.features: ({ "tnum": 1 })
-                            }
-
-                            Text {
-                                visible: Boolean(rowWrapper.modelData.primaryMac)
-                                text: String(rowWrapper.modelData.primaryMac || "")
-                                textFormat: Text.PlainText
-                                color: theme.secondary
-                                font.family: root.fontFamily
-                                font.pixelSize: Commons.Style.font.bodySmall
-                                font.features: ({ "tnum": 1 })
-                            }
-
-                            Text {
-                                visible: Format.isValidNumber(rowWrapper.modelData.linkSpeedMbit)
-                                text: Format.formatLinkSpeed(rowWrapper.modelData.linkSpeedMbit)
-                                textFormat: Text.PlainText
-                                color: theme.secondary
-                                font.family: root.fontFamily
-                                font.pixelSize: Commons.Style.font.bodySmall
-                                font.features: ({ "tnum": 1 })
-                            }
+                            wrapMode: Text.Wrap
+                            text: rowWrapper.resolverObj ? [rowWrapper.resolverObj.address,
+                                rowWrapper.resolverObj.sourceId, rowWrapper.resolverObj.rawStatus].filter(Boolean).join(" · ") : ""
+                            textFormat: Text.PlainText
+                            color: theme.secondary
+                            font.family: root.fontFamily
+                            font.pixelSize: theme.fontBodySmall
                         }
 
-                        LanarchyUi.HistoryChart {
-                            visible: rowWrapper.expanded && rowWrapper.hostHistory !== null && rowWrapper.hostHistory.rtt && rowWrapper.hostHistory.rtt.length > 0
-                            width: Math.min(parent.width, Commons.Style.space(420))
-                            active: root.panelOpen && root.visible && rowWrapper.expanded
-                            metricKind: "rtt"
-                            title: root.strings.t("chart.latencyTitle", "Latency · 24h")
-                            values: rowWrapper.hostHistory ? rowWrapper.hostHistory.rtt : []
-                            timestamps: rowWrapper.hostHistory ? rowWrapper.hostHistory.timestamps : []
-                            lineColor: theme.ink
-                            accentColor: theme.accent
-                            secondaryColor: theme.secondary
-                            ruleColor: theme.rule
-                            fontFamily: root.fontFamily
-                            strings: root.strings
-                        }
-
-                        Flow {
+                        // DNS discrepancy summary drawer.
+                        Column {
+                            visible: rowWrapper.rowKind === "diff" && rowWrapper.diffObj !== null
                             width: parent.width
-                            spacing: Commons.Style.spacing.md
+                            spacing: theme.spacingSm
 
-                            Ui.Button {
-                                visible: Boolean(rowWrapper.modelData.sshTarget)
-                                text: root.strings.t("action.ssh", "SSH")
-                                bordered: true
-                                foreground: theme.ink
-                                accent: theme.accent
-                                fontFamily: root.fontFamily
-                                fontSize: Commons.Style.font.bodySmall
-                                onClicked: root.bridge.openSsh(rowWrapper.modelData.sshTarget)
+                            Text {
+                                width: parent.width
+                                wrapMode: Text.WordWrap
+                                text: rowWrapper.diffObj ? String(rowWrapper.diffObj.summary || rowWrapper.diffObj.kind || "") : ""
+                                textFormat: Text.PlainText
+                                color: theme.statusCaution
+                                font.family: root.fontFamily
+                                font.pixelSize: theme.fontBodySmall
                             }
 
-                            Ui.Button {
-                                visible: Boolean(rowWrapper.modelData.primaryIp)
-                                text: root.strings.t("action.copyIp", "Copy IP")
-                                bordered: true
-                                foreground: theme.ink
-                                accent: theme.accent
-                                fontFamily: root.fontFamily
-                                fontSize: Commons.Style.font.bodySmall
-                                onClicked: root.bridge.copyText(rowWrapper.modelData.primaryIp, "IP")
-                            }
+                            Flow {
+                                width: parent.width
+                                spacing: theme.spacingMd
 
-                            Ui.Button {
-                                visible: rowWrapper.modelData.dnsNames && rowWrapper.modelData.dnsNames.length > 0
-                                text: root.strings.t("action.copyDns", "Copy DNS")
-                                bordered: true
-                                foreground: theme.ink
-                                accent: theme.accent
-                                fontFamily: root.fontFamily
-                                fontSize: Commons.Style.font.bodySmall
-                                onClicked: root.bridge.copyText(rowWrapper.modelData.dnsNames[0], "DNS")
-                            }
-
-                            Ui.Button {
-                                readonly property string targetUrl: {
-                                    if (rowWrapper.modelData.httpsUrl) return String(rowWrapper.modelData.httpsUrl)
-                                    if (rowWrapper.hostRoutes.length > 0 && rowWrapper.hostRoutes[0].httpsUrl)
-                                        return String(rowWrapper.hostRoutes[0].httpsUrl)
-                                    return ""
+                                Ui.Button {
+                                    visible: rowWrapper.diffObj && Boolean(rowWrapper.diffObj.owner)
+                                    text: root.strings.t("action.copyDns", "Copy DNS")
+                                    bordered: true
+                                    foreground: theme.ink
+                                    accent: theme.accent
+                                    fontFamily: root.fontFamily
+                                    fontSize: theme.fontBodySmall
+                                    onClicked: root.bridge.copyText(rowWrapper.diffObj.owner, "DNS")
                                 }
-                                visible: targetUrl !== ""
+                            }
+                        }
+
+                        // Standalone DNS record drawer.
+                        Column {
+                            visible: rowWrapper.rowKind === "record" && rowWrapper.recObj !== null
+                            width: parent.width
+                            spacing: theme.spacingSm
+
+                            Text {
+                                width: parent.width
+                                wrapMode: Text.WordWrap
+                                text: rowWrapper.recObj
+                                    ? (String(rowWrapper.recObj.type || "A") + "  →  " + String(rowWrapper.recObj.value || "") + "  (" + String(rowWrapper.recObj.sourceId || rowWrapper.recObj.origin || "") + ")")
+                                    : ""
+                                textFormat: Text.PlainText
+                                color: theme.secondary
+                                font.family: root.fontFamily
+                                font.pixelSize: theme.fontBodySmall
+                                font.features: ({ "tnum": 1 })
+                            }
+                        }
+
+                        // Route drawer.
+                        Column {
+                            visible: rowWrapper.rowKind === "route" && rowWrapper.routeObj !== null
+                            width: parent.width
+                            spacing: theme.spacingSm
+
+                            Text {
+                                width: parent.width
+                                wrapMode: Text.Wrap
+                                textFormat: Text.PlainText
+                                text: rowWrapper.routeObj ? String(rowWrapper.routeObj.unresolved
+                                    || (rowWrapper.routeObj.hostPatterns || []).join(", ") || rowWrapper.primaryTitle) : ""
+                                color: theme.secondary
+                                font.family: root.fontFamily
+                                font.pixelSize: theme.fontBodySmall
+                            }
+
+                            Ui.Button {
+                                visible: rowWrapper.routeObj && Boolean(rowWrapper.routeObj.httpsUrl)
                                 text: root.strings.t("action.openHttps", "Open HTTPS")
                                 bordered: true
                                 foreground: theme.ink
                                 accent: theme.accent
                                 fontFamily: root.fontFamily
-                                fontSize: Commons.Style.font.bodySmall
-                                onClicked: root.bridge.openHttps(targetUrl)
+                                fontSize: theme.fontBodySmall
+                                onClicked: root.bridge.openHttps(rowWrapper.routeObj.httpsUrl)
+                            }
+                        }
+
+                        // Host drawer.
+                        Column {
+                            visible: rowWrapper.rowKind === "host" && rowWrapper.hostObj !== null
+                            width: parent.width
+                            spacing: theme.spacingLg
+
+                            Flow {
+                                width: parent.width
+                                spacing: Commons.Style.space(16)
+
+                                Text {
+                                    visible: rowWrapper.hostObj && Boolean(rowWrapper.hostObj.primaryIp)
+                                    text: rowWrapper.hostObj ? String(rowWrapper.hostObj.primaryIp || "") : ""
+                                    textFormat: Text.PlainText
+                                    color: theme.ink
+                                    font.family: root.fontFamily
+                                    font.pixelSize: theme.fontBodySmall
+                                    font.features: ({ "tnum": 1 })
+                                }
+
+                                Text {
+                                    visible: rowWrapper.hostObj && Boolean(rowWrapper.hostObj.primaryMac)
+                                    text: rowWrapper.hostObj ? String(rowWrapper.hostObj.primaryMac || "") : ""
+                                    textFormat: Text.PlainText
+                                    color: theme.secondary
+                                    font.family: root.fontFamily
+                                    font.pixelSize: theme.fontBodySmall
+                                    font.features: ({ "tnum": 1 })
+                                }
+
+                                Text {
+                                    visible: rowWrapper.hostObj && Format.isValidNumber(rowWrapper.hostObj.linkSpeedMbit)
+                                    text: rowWrapper.hostObj ? Format.formatLinkSpeed(rowWrapper.hostObj.linkSpeedMbit) : ""
+                                    textFormat: Text.PlainText
+                                    color: theme.secondary
+                                    font.family: root.fontFamily
+                                    font.pixelSize: theme.fontBodySmall
+                                    font.features: ({ "tnum": 1 })
+                                }
                             }
 
-                            Ui.Button {
-                                text: root.strings.t("action.showInAtlas", "Show in Atlas")
-                                bordered: true
-                                foreground: theme.ink
-                                accent: theme.accent
+                            LanarchyUi.HistoryChart {
+                                visible: rowWrapper.expanded && rowWrapper.hostHistory !== null && rowWrapper.hostHistory.rtt && rowWrapper.hostHistory.rtt.length > 0
+                                width: Math.min(parent.width, Commons.Style.space(420))
+                                active: root.panelOpen && root.visible && rowWrapper.expanded
+                                metricKind: "rtt"
+                                title: root.strings.t("chart.latencyTitle", "Latency · %1h").arg(rowWrapper.hostHistory ? rowWrapper.hostHistory.windowHours : 24)
+                                values: rowWrapper.hostHistory ? rowWrapper.hostHistory.rtt : []
+                                timestamps: rowWrapper.hostHistory ? (rowWrapper.hostHistory.rttTimestamps || rowWrapper.hostHistory.timestamps || []) : []
+                                lineColor: theme.ink
+                                accentColor: theme.accentText
+                                secondaryColor: theme.secondary
+                                ruleColor: theme.rule
                                 fontFamily: root.fontFamily
-                                fontSize: Commons.Style.font.bodySmall
-                                onClicked: root.navigation.inspectInAtlas(rowWrapper.modelData.id, "host")
+                                strings: root.strings
+                            }
+
+                            Flow {
+                                width: parent.width
+                                spacing: theme.spacingMd
+
+                                Ui.Button {
+                                    visible: rowWrapper.hostObj && Boolean(rowWrapper.hostObj.sshTarget)
+                                    text: root.strings.t("action.ssh", "SSH")
+                                    bordered: true
+                                    foreground: theme.ink
+                                    accent: theme.accent
+                                    fontFamily: root.fontFamily
+                                    fontSize: theme.fontBodySmall
+                                    onClicked: root.bridge.openSsh(rowWrapper.hostObj.sshTarget)
+                                }
+
+                                Ui.Button {
+                                    visible: rowWrapper.hostObj && Boolean(rowWrapper.hostObj.primaryIp)
+                                    text: root.strings.t("action.copyIp", "Copy IP")
+                                    bordered: true
+                                    foreground: theme.ink
+                                    accent: theme.accent
+                                    fontFamily: root.fontFamily
+                                    fontSize: theme.fontBodySmall
+                                    onClicked: root.bridge.copyText(rowWrapper.hostObj.primaryIp, "IP")
+                                }
+
+                                Ui.Button {
+                                    visible: rowWrapper.hostObj && rowWrapper.hostObj.dnsNames && rowWrapper.hostObj.dnsNames.length > 0
+                                    text: root.strings.t("action.copyDns", "Copy DNS")
+                                    bordered: true
+                                    foreground: theme.ink
+                                    accent: theme.accent
+                                    fontFamily: root.fontFamily
+                                    fontSize: theme.fontBodySmall
+                                    onClicked: root.bridge.copyText(rowWrapper.hostObj.dnsNames[0], "DNS")
+                                }
+
+                                Ui.Button {
+                                    readonly property string targetUrl: {
+                                        if (!rowWrapper.hostObj) return ""
+                                        if (rowWrapper.hostObj.httpsUrl) return String(rowWrapper.hostObj.httpsUrl)
+                                        if (rowWrapper.hostRoutes.length > 0 && rowWrapper.hostRoutes[0].httpsUrl)
+                                            return String(rowWrapper.hostRoutes[0].httpsUrl)
+                                        return ""
+                                    }
+                                    visible: targetUrl !== ""
+                                    text: root.strings.t("action.openHttps", "Open HTTPS")
+                                    bordered: true
+                                    foreground: theme.ink
+                                    accent: theme.accent
+                                    fontFamily: root.fontFamily
+                                    fontSize: theme.fontBodySmall
+                                    onClicked: root.bridge.openHttps(targetUrl)
+                                }
+
+                                Ui.Button {
+                                    text: root.strings.t("action.showInAtlas", "Show in Atlas")
+                                    bordered: true
+                                    foreground: theme.ink
+                                    accent: theme.accent
+                                    fontFamily: root.fontFamily
+                                    fontSize: theme.fontBodySmall
+                                    onClicked: if (rowWrapper.hostObj) root.navigation.inspectInAtlas(rowWrapper.hostObj.id, "host")
+                                }
                             }
                         }
                     }

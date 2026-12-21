@@ -5,18 +5,20 @@ import ".." as Root
 
 // Single-line chromeless top navigation bar: Castle Socket mark, LANARCHY
 // wordmark, native Ui.ButtonGroup destination tabs, and PanelActionButton
-// refresh. Zero window buttons; wraps gracefully on narrow screens so nothing clips.
+// refresh. Accounts for centered tabs against the wider side anchor so brand
+// and tabs never collide before wrapping cleanly onto two rows.
 Item {
     id: root
 
+    Theme { id: theme }
+
     required property string activeView
     required property Commons.Translations strings
-    property bool refreshing: false
     property bool alarmed: false
-    property color foreground: Commons.Color.popups.text
+    property color foreground: theme.ink
     property color accent: Commons.Color.accent
     property color alertColor: Commons.Color.urgent
-    property string fontFamily: Commons.Style.font.family
+    property string fontFamily: theme.fontFamily
 
     signal viewSelected(string viewName)
     signal refreshRequested()
@@ -27,14 +29,14 @@ Item {
         { value: "sources", label: root.strings.t("nav.sources", "3 Sources") }
     ]
 
-    readonly property real singleRowRequiredWidth: brandRow.implicitWidth
-        + navTabs.implicitWidth
-        + refreshBtn.implicitWidth
+    // Centered tabs require clearance equal to twice the wider flanking control.
+    readonly property real singleRowRequiredWidth: navTabs.implicitWidth
+        + 2 * Math.max(brandRow.implicitWidth, refreshBtn.implicitWidth)
         + Commons.Style.space(32)
     readonly property bool stacked: root.width > 0 && root.width < root.singleRowRequiredWidth
 
     implicitHeight: stacked
-        ? (Math.max(brandRow.implicitHeight, refreshBtn.implicitHeight) + Commons.Style.spacing.lg + navTabs.implicitHeight)
+        ? (Math.max(brandRow.implicitHeight, refreshBtn.implicitHeight) + theme.spacingLg + navTabs.implicitHeight)
         : Math.max(Commons.Style.space(36), brandRow.implicitHeight, navTabs.implicitHeight, refreshBtn.implicitHeight)
 
     Row {
@@ -42,7 +44,7 @@ Item {
         anchors.left: parent.left
         anchors.top: root.stacked ? parent.top : undefined
         anchors.verticalCenter: root.stacked ? undefined : parent.verticalCenter
-        spacing: Commons.Style.spacing.lg
+        spacing: theme.spacingLg
 
         Root.LanarchyIcon {
             anchors.verticalCenter: parent.verticalCenter
@@ -59,7 +61,7 @@ Item {
             textFormat: Text.PlainText
             color: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Commons.Style.font.title
+            font.pixelSize: theme.fontTitle
             font.bold: true
             font.letterSpacing: 1.5
         }
@@ -73,14 +75,14 @@ Item {
         background: "transparent"
         accent: root.accent
         fontFamily: root.fontFamily
-        fontSize: Commons.Style.font.body
+        fontSize: theme.fontBody
         focusable: false
 
         anchors.horizontalCenter: root.stacked ? undefined : parent.horizontalCenter
         anchors.verticalCenter: root.stacked ? undefined : parent.verticalCenter
         anchors.left: root.stacked ? parent.left : undefined
         anchors.top: root.stacked ? brandRow.bottom : undefined
-        anchors.topMargin: root.stacked ? Commons.Style.spacing.lg : 0
+        anchors.topMargin: root.stacked ? theme.spacingLg : 0
 
         onChanged: function(nextValue) {
             root.viewSelected(nextValue)
@@ -96,7 +98,6 @@ Item {
         tooltipText: root.strings.t("nav.refreshTooltip", "Refresh observations (r)")
         foreground: root.foreground
         fontFamily: root.fontFamily
-        enabled: !root.refreshing
         onClicked: root.refreshRequested()
     }
 }

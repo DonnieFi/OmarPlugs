@@ -8,8 +8,8 @@ import "../model/Format.js" as Format
 
 // Phase 5 live shell for Destination 3 (Sources):
 // Displays live connector coverage, capability tags, freshness, and resolver
-// status from SnapshotStore, ready for Phase 8's credentialed test-before-add
-// connector workflow.
+// status from SnapshotStore with full keyboard cursor navigation and
+// non-colliding responsive rows.
 Item {
     id: root
 
@@ -17,15 +17,60 @@ Item {
     required property LanarchyModel.NavigationState navigation
     required property LanarchyModel.CollectorBridge bridge
     required property Commons.Translations strings
-    property string fontFamily: Commons.Style.font.family
+    property string fontFamily: theme.fontFamily
 
     LanarchyUi.Theme { id: theme }
 
     readonly property var sources: Array.isArray(root.store.coverageList) ? root.store.coverageList : []
     readonly property var resolvers: Array.isArray(root.store.resolvers) ? root.store.resolvers : []
 
+    readonly property var selectableIds: {
+        const list = []
+        for (let i = 0; i < sources.length; i++) {
+            list.push({ id: String(sources[i].id || ""), kind: "source" })
+        }
+        for (let j = 0; j < resolvers.length; j++) {
+            list.push({ id: String(resolvers[j].id || ""), kind: "resolver" })
+        }
+        return list
+    }
+
+    function stepSelection(delta) {
+        if (root.selectableIds.length === 0) return
+        let idx = -1
+        for (let i = 0; i < root.selectableIds.length; i++) {
+            if (root.selectableIds[i].id === root.navigation.selectedId) {
+                idx = i
+                break
+            }
+        }
+        const next = idx < 0 ? 0 : Math.max(0, Math.min(root.selectableIds.length - 1, idx + delta))
+        const target = root.selectableIds[next]
+        root.navigation.select(target.id, target.kind, false)
+        const item = next < root.sources.length ? sourceRows.itemAt(next) : resolverRows.itemAt(next - root.sources.length)
+        if (!item) return
+        const top = item.mapToItem(sourcesCol, 0, 0).y
+        if (top < scroll.contentY) scroll.contentY = top
+        else if (top + item.height > scroll.contentY + scroll.height)
+            scroll.contentY = Math.max(0, top + item.height - scroll.height)
+    }
+
+    function activateSelection() {
+        if (root.selectableIds.length === 0) return
+        if (!root.selectableIds.some(function(row) { return row.id === root.navigation.selectedId })) {
+            const first = root.selectableIds[0]
+            root.navigation.select(first.id, first.kind, true)
+            return
+        }
+        if (root.navigation.selectedKind === "resolver") {
+            root.navigation.inspectInAtlas(root.navigation.selectedId, "resolver")
+        } else {
+            root.navigation.inspectorOpen = !root.navigation.inspectorOpen
+        }
+    }
+
     function statusMarkForSource(rawStatus) {
-        var s = String(rawStatus || "").toLowerCase()
+        const s = String(rawStatus || "").toLowerCase()
         if (s === "ok") return "reachable"
         if (s === "partial" || s === "stale" || s === "rate_limited") return "degraded"
         if (s === "unreachable" || s === "auth_failed") return "down"
@@ -33,12 +78,12 @@ Item {
     }
 
     function statusLabelForSource(rawStatus) {
-        var s = String(rawStatus || "ok").toLowerCase()
+        const s = String(rawStatus || "ok").toLowerCase()
         return root.strings.t("sources.status." + s, s)
     }
 
     implicitHeight: root.sources.length > 0 || root.resolvers.length > 0
-        ? Commons.Style.space(460)
+        ? Commons.Style.space(420)
         : emptySources.implicitHeight
 
     LanarchyUi.EmptyState {
@@ -57,6 +102,7 @@ Item {
     }
 
     Flickable {
+        id: scroll
         visible: !emptySources.visible
         anchors.fill: parent
         contentWidth: width
@@ -72,7 +118,7 @@ Item {
             Column {
                 visible: root.sources.length > 0
                 width: parent.width
-                spacing: Commons.Style.spacing.md
+                spacing: theme.spacingMd
 
                 Ui.PanelSectionHeader {
                     text: root.strings.t("sources.heading", "OBSERVATION SOURCES")
@@ -81,65 +127,96 @@ Item {
                 }
 
                 Repeater {
+                    id: sourceRows
                     model: root.sources
 
                     delegate: Rectangle {
                         id: srcCard
                         required property var modelData
+                        readonly property bool isSelected: root.navigation.selectedKind === "source"
+                            && root.navigation.selectedId === String(modelData.id || "")
+
                         width: parent.width
                         height: srcRow.implicitHeight + Commons.Style.space(18)
                         radius: Commons.Style.cornerRadius
-                        color: srcMouse.containsMouse ? theme.hoverFill : "transparent"
+                        color: isSelected
+                            ? theme.selectedFill
+                            : (srcMouse.containsMouse ? theme.hoverFill : "transparent")
+
+                        Rectangle {
+                            visible: srcCard.isSelected
+                            anchors.left: parent.left
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            anchors.topMargin: theme.spacingSm
+                            anchors.bottomMargin: theme.spacingSm
+                            width: Commons.Style.space(2)
+                            color: theme.accentOnSelected
+                        }
 
                         Column {
                             id: srcRow
                             anchors.left: parent.left
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            anchors.leftMargin: Commons.Style.spacing.lg
-                            anchors.rightMargin: Commons.Style.spacing.lg
-                            spacing: Commons.Style.spacing.xs
+                            anchors.leftMargin: theme.spacingLg
+                            anchors.rightMargin: theme.spacingLg
+                            spacing: theme.spacingXs
 
                             Item {
                                 width: parent.width
-                                height: Math.max(srcNameRow.implicitHeight, srcStatusText.implicitHeight)
+                                height: Math.max(srcNameText.implicitHeight, srcStatusText.implicitHeight)
 
-                                Row {
-                                    id: srcNameRow
+                                LanarchyUi.StatusMark {
+                                    id: srcMark
+                                    selected: srcCard.isSelected
                                     anchors.left: parent.left
                                     anchors.verticalCenter: parent.verticalCenter
-                                    spacing: Commons.Style.spacing.md
-
-                                    LanarchyUi.StatusMark {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        status: root.statusMarkForSource(srcCard.modelData.status)
-                                        size: Commons.Style.space(8)
-                                        paperColor: theme.paper
-                                        inkColor: theme.ink
-                                        accentColor: theme.accent
-                                    }
-
-                                    Text {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: String(srcCard.modelData.name || srcCard.modelData.id || "")
-                                        textFormat: Text.PlainText
-                                        color: theme.ink
-                                        font.family: root.fontFamily
-                                        font.pixelSize: Commons.Style.font.body
-                                        font.bold: true
-                                    }
+                                    status: root.statusMarkForSource(srcCard.modelData.status)
+                                    size: Commons.Style.space(8)
+                                    strings: root.strings
                                 }
 
                                 Text {
                                     id: srcStatusText
+                                    width: Math.min(implicitWidth, parent.width * 0.45)
+                                    elide: Text.ElideRight
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
                                     text: root.statusLabelForSource(srcCard.modelData.status)
                                     textFormat: Text.PlainText
-                                    color: theme.colorForStatus(srcCard.modelData.status)
+                                    color: srcCard.isSelected ? theme.secondaryOnSelected : theme.colorForStatus(srcCard.modelData.status)
                                     font.family: root.fontFamily
-                                    font.pixelSize: Commons.Style.font.bodySmall
+                                    font.pixelSize: theme.fontBodySmall
                                 }
+
+                                Text {
+                                    id: srcNameText
+                                    anchors.left: srcMark.right
+                                    anchors.leftMargin: theme.spacingMd
+                                    anchors.right: srcStatusText.left
+                                    anchors.rightMargin: theme.spacingLg
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    elide: Text.ElideRight
+                                    text: String(srcCard.modelData.name || srcCard.modelData.id || "")
+                                    textFormat: Text.PlainText
+                                    color: srcCard.isSelected ? theme.accentOnSelected : theme.ink
+                                    font.family: root.fontFamily
+                                    font.pixelSize: theme.fontBody
+                                    font.bold: true
+                                }
+                            }
+
+                            Text {
+                                visible: srcCard.isSelected && root.navigation.inspectorOpen
+                                width: parent.width
+                                wrapMode: Text.Wrap
+                                text: [srcCard.modelData.providerKind, srcCard.modelData.sourceId,
+                                    srcCard.modelData.observedAt].filter(Boolean).join("  ·  ")
+                                textFormat: Text.PlainText
+                                color: theme.secondaryOnSelected
+                                font.family: root.fontFamily
+                                font.pixelSize: theme.fontBodySmall
                             }
 
                             Text {
@@ -149,9 +226,9 @@ Item {
                                 wrapMode: Text.WordWrap
                                 text: String(srcCard.modelData.detail || "")
                                 textFormat: Text.PlainText
-                                color: theme.secondary
+                                color: srcCard.isSelected ? theme.secondaryOnSelected : theme.secondary
                                 font.family: root.fontFamily
-                                font.pixelSize: Commons.Style.font.bodySmall
+                                font.pixelSize: theme.fontBodySmall
                             }
 
                             Text {
@@ -161,9 +238,9 @@ Item {
                                 wrapMode: Text.WordWrap
                                 text: Array.isArray(srcCard.modelData.capabilities) ? srcCard.modelData.capabilities.join("  ·  ") : ""
                                 textFormat: Text.PlainText
-                                color: theme.subtle
+                                color: srcCard.isSelected ? theme.secondaryOnSelected : theme.subtle
                                 font.family: root.fontFamily
-                                font.pixelSize: Commons.Style.font.caption
+                                font.pixelSize: theme.fontCaption
                             }
                         }
 
@@ -181,7 +258,7 @@ Item {
             Column {
                 visible: root.resolvers.length > 0
                 width: parent.width
-                spacing: Commons.Style.spacing.md
+                spacing: theme.spacingMd
 
                 Ui.PanelSectionHeader {
                     text: root.strings.t("sources.resolversHeading", "DNS RESOLVERS")
@@ -190,62 +267,85 @@ Item {
                 }
 
                 Repeater {
+                    id: resolverRows
                     model: root.resolvers
 
-                    delegate: Item {
+                    delegate: Rectangle {
                         id: resRow
                         required property var modelData
+                        readonly property bool isSelected: root.navigation.selectedKind === "resolver"
+                            && root.navigation.selectedId === String(modelData.id || "")
+                        readonly property string resSubtitle: Boolean(modelData.address)
+                            ? (String(modelData.name || modelData.id || "") + "  ·  " + String(modelData.address))
+                            : String(modelData.name || modelData.id || "")
+
                         width: parent.width
-                        height: Commons.Style.space(32)
+                        height: Commons.Style.space(34)
+                        radius: Commons.Style.cornerRadius
+                        color: isSelected
+                            ? theme.selectedFill
+                            : (resMouse.containsMouse ? theme.hoverFill : "transparent")
 
-                        Row {
+                        Rectangle {
+                            visible: resRow.isSelected
                             anchors.left: parent.left
-                            anchors.leftMargin: Commons.Style.spacing.lg
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            anchors.topMargin: theme.spacingSm
+                            anchors.bottomMargin: theme.spacingSm
+                            width: Commons.Style.space(2)
+                            color: theme.accentOnSelected
+                        }
+
+                        LanarchyUi.StatusMark {
+                            id: resMark
+                            selected: resRow.isSelected
+                            anchors.left: parent.left
+                            anchors.leftMargin: theme.spacingLg
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: Commons.Style.spacing.md
-
-                            LanarchyUi.StatusMark {
-                                anchors.verticalCenter: parent.verticalCenter
-                                status: String(resRow.modelData.status || "unknown")
-                                size: Commons.Style.space(8)
-                                paperColor: theme.paper
-                                inkColor: theme.ink
-                                accentColor: theme.accent
-                            }
-
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: String(resRow.modelData.name || resRow.modelData.id || "")
-                                textFormat: Text.PlainText
-                                color: theme.ink
-                                font.family: root.fontFamily
-                                font.pixelSize: Commons.Style.font.body
-                            }
-
-                            Text {
-                                visible: Boolean(resRow.modelData.address)
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: String(resRow.modelData.address || "")
-                                textFormat: Text.PlainText
-                                color: theme.secondary
-                                font.family: root.fontFamily
-                                font.pixelSize: Commons.Style.font.bodySmall
-                                font.features: ({ "tnum": 1 })
-                            }
+                            status: String(resRow.modelData.status || "unknown")
+                            size: Commons.Style.space(8)
+                            strings: root.strings
                         }
 
                         Text {
+                            id: resRttText
+                            width: Math.min(implicitWidth, parent.width * 0.40)
+                            elide: Text.ElideRight
                             anchors.right: parent.right
-                            anchors.rightMargin: Commons.Style.spacing.lg
+                            anchors.rightMargin: theme.spacingLg
                             anchors.verticalCenter: parent.verticalCenter
                             text: String(resRow.modelData.status) === "down"
                                 ? root.strings.t("resolver.noResponse", "No response")
                                 : Format.formatRtt(resRow.modelData.rttMs)
                             textFormat: Text.PlainText
-                            color: String(resRow.modelData.status) === "down" ? theme.statusDown : theme.secondary
+                            color: resRow.isSelected ? theme.secondaryOnSelected : String(resRow.modelData.status) === "down" ? theme.statusDown : theme.secondary
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.bodySmall
+                            font.pixelSize: theme.fontBodySmall
                             font.features: ({ "tnum": 1 })
+                        }
+
+                        Text {
+                            anchors.left: resMark.right
+                            anchors.leftMargin: theme.spacingMd
+                            anchors.right: resRttText.left
+                            anchors.rightMargin: theme.spacingLg
+                            anchors.verticalCenter: parent.verticalCenter
+                            elide: Text.ElideRight
+                            text: resRow.resSubtitle
+                            textFormat: Text.PlainText
+                            color: resRow.isSelected ? theme.accentOnSelected : theme.ink
+                            font.family: root.fontFamily
+                            font.pixelSize: theme.fontBody
+                            font.features: ({ "tnum": 1 })
+                        }
+
+                        MouseArea {
+                            id: resMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.navigation.inspectInAtlas(resRow.modelData.id, "resolver")
                         }
                     }
                 }

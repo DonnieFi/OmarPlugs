@@ -6,13 +6,15 @@ import qs.Ui as Ui
 Item {
     id: root
 
+    Theme { id: theme }
+
     property string title: ""
     property string detail: ""
     property string actionLabel: ""
-    property color foreground: Commons.Color.popups.text
-    property color secondary: Commons.Util.alpha(Commons.Color.popups.text, 0.72)
+    property color foreground: theme.ink
+    property color secondary: theme.secondary
     property color accent: Commons.Color.accent
-    property string fontFamily: Commons.Style.font.family
+    property string fontFamily: theme.fontFamily
 
     signal actionTriggered()
 
@@ -23,7 +25,7 @@ Item {
         id: emptyCol
         anchors.centerIn: parent
         width: Math.min(parent.width - Commons.Style.space(32), Commons.Style.space(420))
-        spacing: Commons.Style.spacing.lg
+        spacing: theme.spacingLg
 
         Text {
             visible: root.title !== ""
@@ -34,7 +36,7 @@ Item {
             textFormat: Text.PlainText
             color: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Commons.Style.font.subtitle
+            font.pixelSize: theme.fontSubtitle
             font.bold: true
         }
 
@@ -47,13 +49,13 @@ Item {
             textFormat: Text.PlainText
             color: root.secondary
             font.family: root.fontFamily
-            font.pixelSize: Commons.Style.font.body
+            font.pixelSize: theme.fontBody
         }
 
         Item {
             visible: root.actionLabel !== ""
             width: parent.width
-            height: visible ? (actionBtn.implicitHeight + Commons.Style.spacing.sm) : 0
+            height: visible ? (actionBtn.implicitHeight + theme.spacingSm) : 0
 
             Ui.Button {
                 id: actionBtn

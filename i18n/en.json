@@ -3,6 +3,7 @@
   "nav.atlas": "1 Atlas",
   "nav.ledger": "2 Hosts & DNS",
   "nav.sources": "3 Sources",
+  "collector.failed": "Collector stopped. Refresh to retry.",
   "nav.refresh": "Refresh",
   "nav.refreshTooltip": "Refresh observations (r)",
   "bar.tooltip.title": "Lanarchy",
@@ -10,17 +11,21 @@
     "one": "%1 host observed",
     "other": "%1 hosts observed"
   },
-  "bar.tooltip.dnsNames": {
-    "one": "%1 local DNS name",
-    "other": "%1 local DNS names"
+  "bar.tooltip.dnsRecords": {
+    "one": "%1 local DNS record",
+    "other": "%1 local DNS records"
+  },
+  "bar.tooltip.dnsOwners": {
+    "one": "%1 distinct DNS name",
+    "other": "%1 distinct DNS names"
   },
   "bar.tooltip.routes": {
     "one": "%1 proxy route",
     "other": "%1 proxy routes"
   },
   "bar.tooltip.differs": {
-    "one": "%1 DNS record differs",
-    "other": "%1 DNS records differ"
+    "one": "%1 DNS difference",
+    "other": "%1 DNS differences"
   },
   "bar.tooltip.incidents": {
     "one": "%1 item needs attention",
@@ -50,6 +55,10 @@
     "one": "%1 host",
     "other": "%1 hosts"
   },
+  "summary.records": {
+    "one": "%1 DNS record",
+    "other": "%1 DNS records"
+  },
   "summary.names": {
     "one": "%1 name",
     "other": "%1 names"
@@ -62,6 +71,7 @@
     "one": "%1 needs attention",
     "other": "%1 need attention"
   },
+  "summary.degraded": "Network degraded",
   "summary.updated": "Updated %1",
   "summary.stale": "Stale · %1",
   "summary.waiting": "Waiting for collector…",
@@ -74,10 +84,11 @@
     "one": "%1 difference",
     "other": "%1 differences"
   },
-  "resolver.localNames": {
-    "one": "%1 local name",
-    "other": "%1 local names"
+  "resolver.records": {
+    "one": "%1 record",
+    "other": "%1 records"
   },
+  "resolver.notCompared": "Not yet compared",
   "resolver.noResponse": "No response",
   "resolver.comparisonPaused": "Comparison paused",
   "atlas.hostsHeading": "HOSTS",
@@ -115,8 +126,12 @@
     "one": "%1 name",
     "other": "%1 names"
   },
+  "ledger.resolverBadge": "Resolver",
   "ledger.dnsSection": "DNS RECORDS",
   "ledger.routesSection": "REVERSE PROXY ROUTES",
+  "ledger.diffBadge": "DNS diff",
+  "ledger.danglingBadge": "No host",
+  "ledger.routeBadge": "Route",
   "sources.heading": "OBSERVATION SOURCES",
   "sources.resolversHeading": "DNS RESOLVERS",
   "sources.emptyTitle": "No source coverage reported yet",
@@ -128,7 +143,8 @@
   "sources.status.rate_limited": "Rate limited",
   "sources.status.stale": "Stale",
   "sources.status.unconfigured": "Available",
-  "chart.latencyTitle": "Latency · 24h",
+  "sources.status.disabled": "Disabled",
+  "chart.latencyTitle": "Latency · %1h",
   "chart.rateTitle": "Receive rate · 24h",
   "chart.min": "Min %1",
   "chart.median": "Median %1",
@@ -144,5 +160,12 @@
   "action.refresh": "Refresh now",
   "action.clearFilter": "Clear filter",
   "help.title": "Keyboard shortcuts",
-  "help.close": "Press Esc or ? to close"
+  "help.close": "Press Esc or ? to close",
+  "help.views": "Atlas · Hosts & DNS · Sources",
+  "help.move": "Move selection",
+  "help.activate": "Inspect or toggle details",
+  "help.filter": "Filter hosts, IPs, DNS, routes",
+  "help.refresh": "Refresh observations",
+  "help.tab": "Switch Omarchy bar panel",
+  "help.escape": "Dismiss help · filter · inspector · panel"
 }

@@ -7,7 +7,7 @@ import "../model" as LanarchyModel
 import "../model/Format.js" as Format
 
 // Phase 5 live shell for Destination 1 (Atlas):
-// Architectural two-column composition (structured network overview + persistent
+// Architectural two-column composition (structured network overview + collapsible
 // Inspector Rail) backed directly by SnapshotStore, ready for Phase 7's full
 // orthogonal spatial routing engine.
 Item {
@@ -18,7 +18,7 @@ Item {
     required property LanarchyModel.CollectorBridge bridge
     required property Commons.Translations strings
     property bool panelOpen: false
-    property string fontFamily: Commons.Style.font.family
+    property string fontFamily: theme.fontFamily
 
     LanarchyUi.Theme { id: theme }
 
@@ -56,8 +56,24 @@ Item {
         ? root.store.historyFor(selectedHost.id)
         : null
 
-    readonly property bool splitLayout: root.width >= Commons.Style.space(800)
+    readonly property bool inspecting: root.navigation.inspectorOpen && (selectedHost !== null || selectedResolver !== null)
+    readonly property bool splitLayout: root.inspecting && root.width >= Commons.Style.space(800)
     readonly property real inspectorWidth: Math.min(Commons.Style.space(310), Math.max(Commons.Style.space(260), Math.round(root.width * 0.28)))
+
+    function ensureSelectedVisible(index) {
+        if (index < 0 || index >= hostRepeater.count) return
+        const item = hostRepeater.itemAt(index)
+        if (!item) return
+        const mapped = item.mapToItem(canvasColumn, 0, 0)
+        const topY = mapped.y
+        const bottomY = topY + item.height
+        if (topY < canvasScroll.contentY) {
+            canvasScroll.contentY = Math.max(0, topY - Commons.Style.space(8))
+        } else if (bottomY > canvasScroll.contentY + canvasScroll.height) {
+            const maxY = Math.max(0, canvasScroll.contentHeight - canvasScroll.height)
+            canvasScroll.contentY = Math.min(maxY, bottomY - canvasScroll.height + Commons.Style.space(8))
+        }
+    }
 
     function stepSelection(delta) {
         if (root.primaryHosts.length === 0) return
@@ -70,15 +86,20 @@ Item {
         }
         const next = idx < 0 ? 0 : Math.max(0, Math.min(root.primaryHosts.length - 1, idx + delta))
         root.navigation.select(root.primaryHosts[next].id, "host", true)
+        Qt.callLater(function() { root.ensureSelectedVisible(next) })
     }
 
     function activateSelection() {
-        if (!root.selectedHost) return
-        root.navigation.select(root.selectedHost.id, "host", true)
+        if (!root.selectedHost && !root.selectedResolver) {
+            root.stepSelection(1)
+            return
+        }
+        if (root.selectedHost) root.navigation.select(root.selectedHost.id, "host")
+        root.navigation.inspectorOpen = !root.navigation.inspectorOpen
     }
 
     implicitHeight: root.store.loaded && (root.allHosts.length > 0 || root.resolvers.length > 0 || root.routes.length > 0)
-        ? Commons.Style.space(520)
+        ? Commons.Style.space(480)
         : emptyView.implicitHeight
 
     LanarchyUi.EmptyState {
@@ -105,9 +126,8 @@ Item {
             id: canvasScroll
             anchors.top: parent.top
             anchors.left: parent.left
-            anchors.bottom: root.splitLayout ? parent.bottom : undefined
             width: root.splitLayout ? Math.max(0, parent.width - root.inspectorWidth - Commons.Style.space(24)) : parent.width
-            height: root.splitLayout ? parent.height : Math.round(parent.height * 0.56)
+            height: !root.inspecting || root.splitLayout ? parent.height : Math.round(parent.height * 0.54)
             contentWidth: width
             contentHeight: canvasColumn.implicitHeight
             clip: true
@@ -126,15 +146,13 @@ Item {
 
                     Row {
                         visible: root.store.wan !== null
-                        spacing: Commons.Style.spacing.md
+                        spacing: theme.spacingMd
 
                         LanarchyUi.StatusMark {
                             anchors.verticalCenter: parent.verticalCenter
                             status: root.store.wan ? String(root.store.wan.status || "unknown") : "unknown"
                             size: Commons.Style.space(8)
-                            paperColor: theme.paper
-                            inkColor: theme.ink
-                            accentColor: theme.accent
+                            strings: root.strings
                         }
 
                         Text {
@@ -143,43 +161,41 @@ Item {
                             textFormat: Text.PlainText
                             color: theme.ink
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.body
+                            font.pixelSize: theme.fontBody
                         }
 
                         Text {
-                            visible: root.store.wan && Format.isValidNumber(root.store.wan.rtt_ms !== undefined ? root.store.wan.rtt_ms : root.store.wan.rttMs)
+                            visible: root.store.wan && Format.isValidNumber(root.store.wan.rttMs)
                             anchors.verticalCenter: parent.verticalCenter
-                            text: root.store.wan ? Format.formatRtt(root.store.wan.rtt_ms !== undefined ? root.store.wan.rtt_ms : root.store.wan.rttMs) : ""
+                            text: root.store.wan ? Format.formatRtt(root.store.wan.rttMs) : ""
                             textFormat: Text.PlainText
                             color: theme.secondary
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.bodySmall
+                            font.pixelSize: theme.fontBodySmall
                             font.features: ({ "tnum": 1 })
                         }
                     }
 
                     Row {
                         visible: root.store.gateway !== null
-                        spacing: Commons.Style.spacing.md
+                        spacing: theme.spacingMd
 
                         LanarchyUi.StatusMark {
                             anchors.verticalCenter: parent.verticalCenter
                             status: root.store.gateway ? String(root.store.gateway.status || "unknown") : "unknown"
                             size: Commons.Style.space(8)
-                            paperColor: theme.paper
-                            inkColor: theme.ink
-                            accentColor: theme.accent
+                            strings: root.strings
                         }
 
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             text: root.store.gateway
-                                ? String(root.store.gateway.label || root.store.gateway.displayName || root.strings.t("atlas.gatewayLabel", "Gateway"))
+                                ? String(root.store.gateway.label || root.strings.t("atlas.gatewayLabel", "Gateway"))
                                 : ""
                             textFormat: Text.PlainText
                             color: theme.ink
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.body
+                            font.pixelSize: theme.fontBody
                             font.bold: true
                         }
 
@@ -190,27 +206,27 @@ Item {
                             textFormat: Text.PlainText
                             color: theme.secondary
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.bodySmall
+                            font.pixelSize: theme.fontBodySmall
                             font.features: ({ "tnum": 1 })
                         }
 
                         Text {
-                            visible: root.store.gateway && Format.isValidNumber(root.store.gateway.rtt_ms !== undefined ? root.store.gateway.rtt_ms : root.store.gateway.rttMs)
+                            visible: root.store.gateway && Format.isValidNumber(root.store.gateway.rttMs)
                             anchors.verticalCenter: parent.verticalCenter
-                            text: root.store.gateway ? Format.formatRtt(root.store.gateway.rtt_ms !== undefined ? root.store.gateway.rtt_ms : root.store.gateway.rttMs) : ""
+                            text: root.store.gateway ? Format.formatRtt(root.store.gateway.rttMs) : ""
                             textFormat: Text.PlainText
                             color: theme.secondary
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.bodySmall
+                            font.pixelSize: theme.fontBodySmall
                             font.features: ({ "tnum": 1 })
                         }
                     }
                 }
 
-                // Primary Hosts lane.
+                // Primary Hosts lane (content-measured card widths, zero circular binding).
                 Column {
                     width: parent.width
-                    spacing: Commons.Style.spacing.md
+                    spacing: theme.spacingMd
 
                     Ui.PanelSectionHeader {
                         text: root.strings.t("atlas.hostsHeading", "HOSTS")
@@ -223,6 +239,7 @@ Item {
                         spacing: Commons.Style.space(12)
 
                         Repeater {
+                            id: hostRepeater
                             model: root.primaryHosts
 
                             delegate: Item {
@@ -230,8 +247,9 @@ Item {
                                 required property var modelData
 
                                 readonly property bool isSelected: root.selectedHost !== null && root.selectedHost.id === modelData.id
+                                readonly property string hostLabel: String(modelData.displayName || modelData.id || "")
                                 readonly property string subline: {
-                                    var bits = []
+                                    const bits = []
                                     if (Format.isValidNumber(modelData.rttMs)) bits.push(Format.formatRtt(modelData.rttMs))
                                     if (Format.isValidNumber(modelData.rxBytesPerSec) && modelData.rxBytesPerSec > 0)
                                         bits.push("↓ " + Format.formatBytesPerSec(modelData.rxBytesPerSec))
@@ -239,7 +257,31 @@ Item {
                                     return bits.join("  ·  ")
                                 }
 
-                                width: Math.max(Commons.Style.space(156), Math.min(Commons.Style.space(220), nodeCol.implicitWidth + Commons.Style.space(28)))
+                                TextMetrics {
+                                    id: titleMetrics
+                                    font.family: root.fontFamily
+                                    font.pixelSize: theme.fontBody
+                                    font.bold: true
+                                    text: nodeDelegate.hostLabel
+                                }
+
+                                TextMetrics {
+                                    id: subMetrics
+                                    font.family: root.fontFamily
+                                    font.pixelSize: theme.fontCaption
+                                    text: nodeDelegate.subline
+                                }
+
+                                readonly property real measuredInnerWidth: Math.max(
+                                    titleMetrics.advanceWidth + Commons.Style.space(16),
+                                    subMetrics.advanceWidth + Commons.Style.space(14)
+                                )
+                                readonly property real maxCardW: Math.min(Commons.Style.space(220), Math.max(Commons.Style.space(144), canvasScroll.width))
+
+                                width: Math.max(
+                                    Commons.Style.space(144),
+                                    Math.min(maxCardW, Math.ceil(measuredInnerWidth) + Commons.Style.space(26))
+                                )
                                 height: Math.max(Commons.Style.space(52), nodeCol.implicitHeight + Commons.Style.space(16))
 
                                 Rectangle {
@@ -264,10 +306,10 @@ Item {
                                     anchors.left: parent.left
                                     anchors.top: parent.top
                                     anchors.bottom: parent.bottom
-                                    anchors.topMargin: Commons.Style.spacing.sm
-                                    anchors.bottomMargin: Commons.Style.spacing.sm
+                                    anchors.topMargin: theme.spacingSm
+                                    anchors.bottomMargin: theme.spacingSm
                                     width: Commons.Style.space(2)
-                                    color: theme.accent
+                                    color: theme.accentOnSelected
                                 }
 
                                 Column {
@@ -277,30 +319,29 @@ Item {
                                     anchors.verticalCenter: parent.verticalCenter
                                     anchors.leftMargin: Commons.Style.space(12)
                                     anchors.rightMargin: Commons.Style.space(10)
-                                    spacing: Commons.Style.spacing.xs
+                                    spacing: theme.spacingXs
 
                                     Row {
                                         width: parent.width
-                                        spacing: Commons.Style.spacing.md
+                                        spacing: theme.spacingMd
 
                                         LanarchyUi.StatusMark {
                                             anchors.verticalCenter: parent.verticalCenter
                                             status: nodeDelegate.modelData.isNew ? "new" : String(nodeDelegate.modelData.status || "unknown")
+                                            selected: nodeDelegate.isSelected
                                             size: Commons.Style.space(7)
-                                            paperColor: theme.paper
-                                            inkColor: theme.ink
-                                            accentColor: theme.accent
+                                            strings: root.strings
                                         }
 
                                         Text {
                                             anchors.verticalCenter: parent.verticalCenter
                                             width: Math.max(0, parent.width - Commons.Style.space(15))
                                             wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                                            text: String(nodeDelegate.modelData.displayName || nodeDelegate.modelData.id || "")
+                                            text: nodeDelegate.hostLabel
                                             textFormat: Text.PlainText
-                                            color: nodeDelegate.isSelected ? theme.accent : theme.ink
+                                            color: nodeDelegate.isSelected ? theme.accentOnSelected : theme.ink
                                             font.family: root.fontFamily
-                                            font.pixelSize: Commons.Style.font.body
+                                            font.pixelSize: theme.fontBody
                                             font.bold: nodeDelegate.isSelected
                                         }
                                     }
@@ -309,11 +350,12 @@ Item {
                                         visible: nodeDelegate.subline !== ""
                                         width: parent.width
                                         leftPadding: Commons.Style.space(13)
+                                        elide: Text.ElideRight
                                         text: nodeDelegate.subline
                                         textFormat: Text.PlainText
-                                        color: theme.secondary
+                                        color: nodeDelegate.isSelected ? theme.secondaryOnSelected : theme.secondary
                                         font.family: root.fontFamily
-                                        font.pixelSize: Commons.Style.font.caption
+                                        font.pixelSize: theme.fontCaption
                                         font.features: ({ "tnum": 1 })
                                     }
                                 }
@@ -333,7 +375,7 @@ Item {
                 // Collapsed peripheral devices summary row.
                 Row {
                     visible: root.peripheralCount > 0
-                    spacing: Commons.Style.spacing.lg
+                    spacing: theme.spacingLg
 
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
@@ -342,7 +384,7 @@ Item {
                         textFormat: Text.PlainText
                         color: theme.secondary
                         font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.bodySmall
+                        font.pixelSize: theme.fontBodySmall
                         font.features: ({ "tnum": 1 })
                     }
 
@@ -351,7 +393,7 @@ Item {
                         foreground: theme.ink
                         accent: theme.accent
                         fontFamily: root.fontFamily
-                        fontSize: Commons.Style.font.bodySmall
+                        fontSize: theme.fontBodySmall
                         onClicked: root.navigation.setView("ledger")
                     }
                 }
@@ -360,7 +402,7 @@ Item {
                 Column {
                     visible: root.routes.length > 0
                     width: parent.width
-                    spacing: Commons.Style.spacing.md
+                    spacing: theme.spacingMd
 
                     Ui.PanelSectionHeader {
                         text: root.strings.t("atlas.routesHeading", "PROXY ROUTES")
@@ -370,7 +412,7 @@ Item {
 
                     Flow {
                         width: parent.width
-                        spacing: Commons.Style.spacing.lg
+                        spacing: theme.spacingLg
 
                         Repeater {
                             model: root.routes.slice(0, 12)
@@ -378,15 +420,13 @@ Item {
                             delegate: Row {
                                 id: routeChip
                                 required property var modelData
-                                spacing: Commons.Style.spacing.sm
+                                spacing: theme.spacingSm
 
                                 LanarchyUi.StatusMark {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    status: String(routeChip.modelData.status || "reachable")
+                                    status: String(routeChip.modelData.status || "observed")
                                     size: Commons.Style.space(7)
-                                    paperColor: theme.paper
-                                    inkColor: theme.ink
-                                    accentColor: theme.accent
+                                    strings: root.strings
                                 }
 
                                 Text {
@@ -395,7 +435,7 @@ Item {
                                     textFormat: Text.PlainText
                                     color: theme.secondary
                                     font.family: root.fontFamily
-                                    font.pixelSize: Commons.Style.font.bodySmall
+                                    font.pixelSize: theme.fontBodySmall
                                 }
                             }
                         }
@@ -416,19 +456,20 @@ Item {
         }
 
         Ui.PanelSeparator {
-            visible: !root.splitLayout
+            visible: root.inspecting && !root.splitLayout
             anchors.top: canvasScroll.bottom
-            anchors.topMargin: Commons.Style.spacing.lg
+            anchors.topMargin: theme.spacingLg
             width: parent.width
             foreground: theme.ink
         }
 
-        // Persistent right-hand Inspector Rail.
+        // Collapsible Inspector Rail.
         Flickable {
             id: inspectorRail
+            visible: root.inspecting
             anchors.right: parent.right
             anchors.bottom: parent.bottom
-            anchors.top: root.splitLayout ? parent.top : canvasScroll.bottom
+            anchors.top: !root.inspecting || root.splitLayout ? parent.top : canvasScroll.bottom
             anchors.topMargin: root.splitLayout ? 0 : Commons.Style.space(16)
             width: root.splitLayout ? root.inspectorWidth : parent.width
             contentWidth: width
@@ -439,7 +480,7 @@ Item {
             Column {
                 id: inspectorCol
                 width: inspectorRail.width
-                spacing: Commons.Style.spacing.xl
+                spacing: theme.spacingXl
 
                 Ui.PanelSectionHeader {
                     text: root.strings.t("atlas.inspectorHeading", "INSPECTOR")
@@ -451,17 +492,15 @@ Item {
                 Column {
                     visible: root.selectedResolver !== null
                     width: parent.width
-                    spacing: Commons.Style.spacing.md
+                    spacing: theme.spacingMd
 
                     Row {
-                        spacing: Commons.Style.spacing.md
+                        spacing: theme.spacingMd
                         LanarchyUi.StatusMark {
                             anchors.verticalCenter: parent.verticalCenter
                             status: root.selectedResolver ? String(root.selectedResolver.status || "unknown") : "unknown"
                             size: Commons.Style.space(8)
-                            paperColor: theme.paper
-                            inkColor: theme.ink
-                            accentColor: theme.accent
+                            strings: root.strings
                         }
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -469,7 +508,7 @@ Item {
                             textFormat: Text.PlainText
                             color: theme.ink
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.subtitle
+                            font.pixelSize: theme.fontSubtitle
                             font.bold: true
                         }
                     }
@@ -480,7 +519,7 @@ Item {
                         textFormat: Text.PlainText
                         color: theme.secondary
                         font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.body
+                        font.pixelSize: theme.fontBody
                         font.features: ({ "tnum": 1 })
                     }
 
@@ -490,7 +529,20 @@ Item {
                         textFormat: Text.PlainText
                         color: theme.secondary
                         font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.bodySmall
+                        font.pixelSize: theme.fontBodySmall
+                        font.features: ({ "tnum": 1 })
+                    }
+
+                    Text {
+                        visible: root.selectedResolver && Format.isValidNumber(root.selectedResolver.recordCount)
+                        text: root.selectedResolver
+                            ? root.strings.tn("resolver.records", Number(root.selectedResolver.recordCount), "%1 records")
+                                .arg(Commons.I18n.formatNumber(Number(root.selectedResolver.recordCount)))
+                            : ""
+                        textFormat: Text.PlainText
+                        color: theme.secondary
+                        font.family: root.fontFamily
+                        font.pixelSize: theme.fontBodySmall
                         font.features: ({ "tnum": 1 })
                     }
                 }
@@ -499,23 +551,21 @@ Item {
                 Column {
                     visible: root.selectedResolver === null && root.selectedHost !== null
                     width: parent.width
-                    spacing: Commons.Style.spacing.lg
+                    spacing: theme.spacingLg
 
                     Column {
                         width: parent.width
-                        spacing: Commons.Style.spacing.xs
+                        spacing: theme.spacingXs
 
                         Row {
                             width: parent.width
-                            spacing: Commons.Style.spacing.md
+                            spacing: theme.spacingMd
 
                             LanarchyUi.StatusMark {
                                 anchors.verticalCenter: parent.verticalCenter
                                 status: root.selectedHost ? (root.selectedHost.isNew ? "new" : String(root.selectedHost.status || "unknown")) : "unknown"
                                 size: Commons.Style.space(8)
-                                paperColor: theme.paper
-                                inkColor: theme.ink
-                                accentColor: theme.accent
+                                strings: root.strings
                             }
 
                             Text {
@@ -526,7 +576,7 @@ Item {
                                 textFormat: Text.PlainText
                                 color: theme.ink
                                 font.family: root.fontFamily
-                                font.pixelSize: Commons.Style.font.subtitle
+                                font.pixelSize: theme.fontSubtitle
                                 font.bold: true
                             }
                         }
@@ -537,7 +587,7 @@ Item {
                             textFormat: Text.PlainText
                             color: theme.secondary
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.body
+                            font.pixelSize: theme.fontBody
                             font.features: ({ "tnum": 1 })
                         }
 
@@ -551,7 +601,7 @@ Item {
                             textFormat: Text.PlainText
                             color: theme.subtle
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.caption
+                            font.pixelSize: theme.fontCaption
                             font.features: ({ "tnum": 1 })
                         }
                     }
@@ -567,7 +617,7 @@ Item {
                             textFormat: Text.PlainText
                             color: theme.ink
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.bodySmall
+                            font.pixelSize: theme.fontBodySmall
                             font.features: ({ "tnum": 1 })
                         }
 
@@ -577,7 +627,7 @@ Item {
                             textFormat: Text.PlainText
                             color: theme.secondary
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.bodySmall
+                            font.pixelSize: theme.fontBodySmall
                             font.features: ({ "tnum": 1 })
                         }
 
@@ -587,7 +637,7 @@ Item {
                             textFormat: Text.PlainText
                             color: theme.secondary
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.bodySmall
+                            font.pixelSize: theme.fontBodySmall
                             font.features: ({ "tnum": 1 })
                         }
 
@@ -597,7 +647,7 @@ Item {
                             textFormat: Text.PlainText
                             color: theme.secondary
                             font.family: root.fontFamily
-                            font.pixelSize: Commons.Style.font.bodySmall
+                            font.pixelSize: theme.fontBodySmall
                             font.features: ({ "tnum": 1 })
                         }
                     }
@@ -606,7 +656,7 @@ Item {
                     Column {
                         visible: root.selectedHost && ((root.selectedHost.dnsNames && root.selectedHost.dnsNames.length > 0) || root.selectedHostRecords.length > 0)
                         width: parent.width
-                        spacing: Commons.Style.spacing.xs
+                        spacing: theme.spacingXs
 
                         Ui.PanelSectionHeader {
                             text: root.strings.t("ledger.dnsSection", "DNS RECORDS")
@@ -629,23 +679,23 @@ Item {
                                 textFormat: Text.PlainText
                                 color: theme.secondary
                                 font.family: root.fontFamily
-                                font.pixelSize: Commons.Style.font.bodySmall
+                                font.pixelSize: theme.fontBodySmall
                                 font.features: ({ "tnum": 1 })
                             }
                         }
                     }
 
-                    // 24h single-metric RTT chart (only repaints while open and visible).
+                    // Single-metric RTT chart (only repaints while open and visible).
                     LanarchyUi.HistoryChart {
                         visible: root.selectedHistory !== null && root.selectedHistory.rtt && root.selectedHistory.rtt.length > 0
                         width: parent.width
                         active: root.panelOpen && root.visible
                         metricKind: "rtt"
-                        title: root.strings.t("chart.latencyTitle", "Latency · 24h")
+                        title: root.strings.t("chart.latencyTitle", "Latency · %1h").arg(root.selectedHistory ? root.selectedHistory.windowHours : 24)
                         values: root.selectedHistory ? root.selectedHistory.rtt : []
-                        timestamps: root.selectedHistory ? root.selectedHistory.timestamps : []
+                        timestamps: root.selectedHistory ? (root.selectedHistory.rttTimestamps || root.selectedHistory.timestamps || []) : []
                         lineColor: theme.ink
-                        accentColor: theme.accent
+                        accentColor: theme.accentText
                         secondaryColor: theme.secondary
                         ruleColor: theme.rule
                         fontFamily: root.fontFamily
@@ -655,7 +705,7 @@ Item {
                     // Contextual quick actions.
                     Flow {
                         width: parent.width
-                        spacing: Commons.Style.spacing.md
+                        spacing: theme.spacingMd
 
                         Ui.Button {
                             visible: root.selectedHost && Boolean(root.selectedHost.sshTarget)
@@ -664,7 +714,7 @@ Item {
                             foreground: theme.ink
                             accent: theme.accent
                             fontFamily: root.fontFamily
-                            fontSize: Commons.Style.font.bodySmall
+                            fontSize: theme.fontBodySmall
                             onClicked: root.bridge.openSsh(root.selectedHost.sshTarget)
                         }
 
@@ -675,7 +725,7 @@ Item {
                             foreground: theme.ink
                             accent: theme.accent
                             fontFamily: root.fontFamily
-                            fontSize: Commons.Style.font.bodySmall
+                            fontSize: theme.fontBodySmall
                             onClicked: root.bridge.copyText(root.selectedHost.primaryIp, "IP")
                         }
 
@@ -686,7 +736,7 @@ Item {
                             foreground: theme.ink
                             accent: theme.accent
                             fontFamily: root.fontFamily
-                            fontSize: Commons.Style.font.bodySmall
+                            fontSize: theme.fontBodySmall
                             onClicked: root.bridge.copyText(root.selectedHost.dnsNames[0], "DNS")
                         }
 
@@ -704,7 +754,7 @@ Item {
                             foreground: theme.ink
                             accent: theme.accent
                             fontFamily: root.fontFamily
-                            fontSize: Commons.Style.font.bodySmall
+                            fontSize: theme.fontBodySmall
                             onClicked: root.bridge.openHttps(targetUrl)
                         }
 
@@ -714,7 +764,7 @@ Item {
                             foreground: theme.ink
                             accent: theme.accent
                             fontFamily: root.fontFamily
-                            fontSize: Commons.Style.font.bodySmall
+                            fontSize: theme.fontBodySmall
                             onClicked: if (root.selectedHost) root.navigation.inspectInLedger(root.selectedHost.id, "host")
                         }
                     }
@@ -728,7 +778,7 @@ Item {
                     textFormat: Text.PlainText
                     color: theme.secondary
                     font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.bodySmall
+                    font.pixelSize: theme.fontBodySmall
                 }
             }
         }

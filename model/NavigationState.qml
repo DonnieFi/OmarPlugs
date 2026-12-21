@@ -9,12 +9,14 @@ QtObject {
     // "atlas" | "ledger" | "sources"
     property string activeView: "atlas"
     property string selectedId: ""
-    // "" | "host" | "record" | "route" | "resolver" | "source" | "group"
+    // "" | "host" | "record" | "diff" | "route" | "resolver" | "source" | "group"
     property string selectedKind: ""
 
     property string filterText: ""
     // "all" | "attention" | "hosts" | "dns" | "routes" | "new"
     property string filterMode: "all"
+    // Driven strictly by the real FilterInput.activeFocus so keyboard Escape
+    // can never be locked out on views without an active text input.
     property bool filterFocused: false
 
     property bool inspectorOpen: false
@@ -31,10 +33,9 @@ QtObject {
     signal restorePanelFocusRequested()
 
     function setView(viewName) {
-        var v = String(viewName || "")
+        const v = String(viewName || "")
         if (v !== "atlas" && v !== "ledger" && v !== "sources") return
         if (root.activeView === v) return
-        root.filterFocused = false
         root.activeView = v
         root.restorePanelFocusRequested()
     }
@@ -51,7 +52,6 @@ QtObject {
         root.selectedId = String(id || "")
         root.selectedKind = String(kind || "host")
         root.inspectorOpen = true
-        root.filterFocused = false
         root.activeView = "ledger"
         root.restorePanelFocusRequested()
     }
@@ -60,7 +60,6 @@ QtObject {
         root.selectedId = String(id || "")
         root.selectedKind = String(kind || "host")
         root.inspectorOpen = true
-        root.filterFocused = false
         root.activeView = "atlas"
         root.restorePanelFocusRequested()
     }
@@ -68,22 +67,19 @@ QtObject {
     function openDiscrepancies() {
         root.filterMode = "attention"
         root.filterText = ""
-        root.filterFocused = false
         root.activeView = "ledger"
         root.restorePanelFocusRequested()
     }
 
+    // Always switches to Hosts & DNS (including from Atlas) before requesting
+    // focus on FilterInput; FilterInput.activeFocus drives filterFocused.
     function openFilter() {
-        if (root.activeView === "sources") {
-            root.activeView = "ledger"
-        }
-        root.filterFocused = true
+        root.activeView = "ledger"
         root.focusFilterRequested()
     }
 
     function clearFilter() {
         root.filterText = ""
-        root.filterFocused = false
         root.restorePanelFocusRequested()
     }
 
@@ -107,13 +103,16 @@ QtObject {
             root.restorePanelFocusRequested()
             return true
         }
-        if (root.filterText !== "") {
+        if (root.activeView === "ledger" && root.filterText !== "") {
             root.filterText = ""
             return true
         }
         if (root.filterFocused) {
-            root.filterFocused = false
             root.restorePanelFocusRequested()
+            return true
+        }
+        if (root.activeView === "ledger" && root.filterMode !== "all") {
+            root.filterMode = "all"
             return true
         }
         if (root.inspectorOpen) {
@@ -128,6 +127,5 @@ QtObject {
         root.confirmOpen = false
         root.helpOpen = false
         root.editing = false
-        root.filterFocused = false
     }
 }

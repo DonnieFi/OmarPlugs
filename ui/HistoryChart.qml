@@ -10,17 +10,19 @@ import "../model/Format.js" as Format
 Item {
     id: root
 
+    Theme { id: theme }
+
     property var values: []
     property var timestamps: []
     // "rtt" | "rate"
     property string metricKind: "rtt"
     property string title: ""
     property bool active: true
-    property color lineColor: Commons.Color.popups.text
+    property color lineColor: theme.ink
     property color accentColor: Commons.Color.accent
-    property color secondaryColor: Commons.Util.alpha(Commons.Color.popups.text, 0.72)
-    property color ruleColor: Commons.Util.alpha(Commons.Color.popups.text, 0.16)
-    property string fontFamily: Commons.Style.font.family
+    property color secondaryColor: theme.secondary
+    property color ruleColor: theme.rule
+    property string fontFamily: theme.fontFamily
     property Commons.Translations strings: null
 
     property int hoverIndex: -1
@@ -88,7 +90,7 @@ Item {
     Column {
         id: chartColumn
         width: parent.width
-        spacing: Commons.Style.spacing.sm
+        spacing: theme.spacingSm
 
         Item {
             width: parent.width
@@ -103,7 +105,7 @@ Item {
                 textFormat: Text.PlainText
                 color: root.secondaryColor
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.bodySmall
+                font.pixelSize: theme.fontBodySmall
             }
 
             Text {
@@ -114,7 +116,7 @@ Item {
                 textFormat: Text.PlainText
                 color: root.accentColor
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.bodySmall
+                font.pixelSize: theme.fontBodySmall
                 font.features: ({ "tnum": 1 })
             }
         }
@@ -196,7 +198,7 @@ Item {
                 textFormat: Text.PlainText
                 color: root.secondaryColor
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.caption
+                font.pixelSize: theme.fontCaption
             }
 
             // Hover crosshair hairline.
@@ -256,7 +258,7 @@ Item {
                 textFormat: Text.PlainText
                 color: root.secondaryColor
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.caption
+                font.pixelSize: theme.fontCaption
                 font.features: ({ "tnum": 1 })
             }
 
@@ -266,7 +268,7 @@ Item {
                 textFormat: Text.PlainText
                 color: root.secondaryColor
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.caption
+                font.pixelSize: theme.fontCaption
                 font.features: ({ "tnum": 1 })
             }
 
@@ -276,7 +278,7 @@ Item {
                 textFormat: Text.PlainText
                 color: root.secondaryColor
                 font.family: root.fontFamily
-                font.pixelSize: Commons.Style.font.caption
+                font.pixelSize: theme.fontCaption
                 font.features: ({ "tnum": 1 })
             }
         }

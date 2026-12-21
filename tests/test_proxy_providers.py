@@ -575,6 +575,46 @@ class TestTraefikNpmAndStaticProviders(unittest.TestCase):
             )
             self.assertEqual(bad_prov.collect().status, "disabled")
 
+    def test_traefik_rule_negation_unsupported_and_regexp_context(self) -> None:
+        neg = parse_traefik_rule("!Host(`secret.lan`)")
+        self.assertEqual(neg["hosts"], ())
+        self.assertIn("secret.lan", neg["negatedHosts"])
+
+        double_neg = parse_traefik_rule("!(Host(`a.lan`) || Host(`b.lan`))")
+        self.assertEqual(double_neg["hosts"], ())
+        self.assertEqual(set(double_neg["negatedHosts"]), {"a.lan", "b.lan"})
+
+        regex_rule = r"Host(`app.lan`) && HostRegexp(`^.+\.lan$`)"
+        and_regex = parse_traefik_rule(regex_rule)
+        self.assertEqual(and_regex["hosts"], ("app.lan",))
+        self.assertEqual(and_regex["hostRegexps"], (r"^.+\.lan$",))
+
+        or_regex = parse_traefik_rule(r"Host(`app.lan`) || HostRegexp(`^.+\.lan$`)")
+        self.assertEqual(or_regex["hosts"], ("app.lan",))
+        self.assertEqual(or_regex["hostRegexps"], (r"^.+\.lan$",))
+
+        services = [
+            {"name": "svc@file", "provider": "file", "loadBalancer": {"servers": [{"url": "http://192.168.1.40:8080"}]}}
+        ]
+        cases = [
+            ("negated-r@file", "!Host(`secret.lan`)", (), "negated_host"),
+            ("and-regex@file", regex_rule, ("app.lan",), "host_regexp"),
+            ("or-regex@file", r"Host(`app.lan`) || HostRegexp(`^.+\.lan$`)", ("app.lan",), "host_regexp"),
+            ("clientip@file", "Host(`app.lan`) && ClientIP(`10.0.0.0/8`)", ("app.lan",), "unsupported_matcher: ClientIP"),
+            ("header@file", "Host(`app.lan`) && Header(`X-Test`, `1`)", ("app.lan",), "unsupported_matcher: Header"),
+            ("query@file", "Host(`app.lan`) && Query(`a`, `b`)", ("app.lan",), "unsupported_matcher: Query"),
+            ("method@file", "Host(`app.lan`) && Method(`GET`)", ("app.lan",), "unsupported_matcher: Method"),
+            ("pathregexp@file", "Host(`app.lan`) && PathRegexp(`^/x`)", ("app.lan",), "unsupported_matcher: PathRegexp"),
+            ("headerregexp@file", "Host(`app.lan`) && HeaderRegexp(`X`, `^y`)", ("app.lan",), "unsupported_matcher: HeaderRegexp"),
+        ]
+        for name, rule, expected_hosts, expected_reason in cases:
+            router = {"name": name, "rule": rule, "service": "svc@file", "provider": "file", "status": "enabled"}
+            routes = extract_traefik_routes([router], services)
+            self.assertEqual(len(routes), 1, name)
+            self.assertEqual(routes[0].host_patterns, expected_hosts, name)
+            self.assertIn(expected_reason, routes[0].unresolved or "", name)
+            self.assertIn(f"router {name}", routes[0].unresolved or "", name)
+
     def test_npm_proxy_hosts_parsing_and_disabled_handling(self) -> None:
         payload = [
             {

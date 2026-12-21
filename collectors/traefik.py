@@ -46,9 +46,9 @@ from plugin_paths import assert_private_secrets_file
 DEFAULT_TRAEFIK_URL = "http://127.0.0.1:8080"
 MAX_SERVICE_DEPTH = 8
 
-# Match Traefik rule matcher invocation starts like Host(...), HostRegexp(...), Path(...), PathPrefix(...)
-_MATCHER_START_RE = re.compile(r"\b(Host|HostRegexp|Path|PathPrefix)\s*\(")
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _QUOTED_ARG_RE = re.compile(r"`([^`]+)`|\"([^\"]+)\"|'([^']+)'")
+_SUPPORTED_MATCHERS = frozenset({"Host", "HostRegexp", "Path", "PathPrefix"})
 
 
 # ---------------------------------------------------------------------------
@@ -124,26 +124,32 @@ def _extract_quoted_args(arg_blob: str) -> list[str]:
     return args
 
 
-def _scan_matcher_calls(rule: str) -> list[tuple[str, str]]:
-    """Scan matcher calls ``Fn(...)`` while respecting quotes so parens inside HostRegexp work."""
+def _parse_rule_matcher_calls(rule: str) -> list[tuple[str, str, bool]]:
+    """Parse Traefik rule matcher calls with boolean/negation context.
+
+    Returns ``(matcher_name, raw_arg_blob, negated)`` for every call, including
+    unsupported matchers so callers can mark routes unresolved honestly.
+    """
     text = rule or ""
-    calls: list[tuple[str, str]] = []
-    pos = 0
     n = len(text)
-    while pos < n:
-        m = _MATCHER_START_RE.search(text, pos)
-        if not m:
-            break
-        fn = m.group(1)
-        idx = m.end()
-        arg_start = idx
-        quote_ch: str | None = None
+    calls: list[tuple[str, str, bool]] = []
+
+    def skip_ws(i: int) -> int:
+        while i < n and text[i].isspace():
+            i += 1
+        return i
+
+    def consume_args(i: int) -> tuple[str, int]:
+        # ``i`` points at the opening parenthesis.
         depth = 1
-        while idx < n and depth > 0:
-            ch = text[idx]
+        start = i + 1
+        j = i + 1
+        quote_ch: str | None = None
+        while j < n and depth > 0:
+            ch = text[j]
             if quote_ch is not None:
-                if ch == "\\" and quote_ch != "`" and idx + 1 < n:
-                    idx += 2
+                if ch == "\\" and quote_ch != "`" and j + 1 < n:
+                    j += 2
                     continue
                 if ch == quote_ch:
                     quote_ch = None
@@ -155,29 +161,81 @@ def _scan_matcher_calls(rule: str) -> list[tuple[str, str]]:
                 elif ch == ")":
                     depth -= 1
                     if depth == 0:
-                        calls.append((fn, text[arg_start:idx]))
-                        idx += 1
-                        break
-            idx += 1
-        pos = idx
+                        return text[start:j], j + 1
+            j += 1
+        return text[start:n], n
+
+    def parse_unary(i: int, negated: bool) -> int:
+        i = skip_ws(i)
+        if i >= n:
+            return i
+        if text[i] == "!":
+            return parse_unary(i + 1, not negated)
+        if text[i] == "(":
+            j = parse_or(i + 1, negated)
+            j = skip_ws(j)
+            if j < n and text[j] == ")":
+                j += 1
+            return j
+        m = _IDENT_RE.match(text, i)
+        if not m:
+            return i + 1
+        fn = m.group(0)
+        j = skip_ws(m.end())
+        if j < n and text[j] == "(":
+            arg_blob, after = consume_args(j)
+            calls.append((fn, arg_blob, negated))
+            return after
+        return m.end()
+
+    def parse_and(i: int, negated: bool) -> int:
+        i = parse_unary(i, negated)
+        while True:
+            i = skip_ws(i)
+            if text.startswith("&&", i):
+                i = parse_unary(skip_ws(i + 2), negated)
+            else:
+                return i
+
+    def parse_or(i: int, negated: bool) -> int:
+        i = parse_and(i, negated)
+        while True:
+            i = skip_ws(i)
+            if text.startswith("||", i):
+                i = parse_and(skip_ws(i + 2), negated)
+            else:
+                return i
+
+    pos = 0
+    while pos < n:
+        next_pos = parse_or(pos, False)
+        pos = next_pos if next_pos > pos else pos + 1
     return calls
 
 
 def parse_traefik_rule(rule: str) -> dict[str, Any]:
     """Parse a Traefik router ``rule`` expression into normalized hosts, paths, and regexps.
 
-    Supports both Traefik v2 comma-separated multi-arg forms
-    (``Host(`a.lan`, `b.lan`)``) and Traefik v3 boolean-combined forms
-    (``Host(`a.lan`) || Host(`b.lan`)``), including parenthesized regexes inside
-    ``HostRegexp(...)``.
+    Tracks boolean/negation context so negated ``Host`` matchers never emit
+    positive hosts, and records unsupported matchers for unresolved reasons.
     """
     hosts: list[str] = []
     paths: list[str] = []
     host_regexps: list[str] = []
+    negated_hosts: list[str] = []
+    unsupported: list[str] = []
 
-    for fn, arg_blob in _scan_matcher_calls(rule):
+    for fn, arg_blob, negated in _parse_rule_matcher_calls(rule):
         args = _extract_quoted_args(arg_blob)
         if fn == "Host":
+            if negated:
+                for raw_host in args:
+                    token = raw_host.strip() or "!Host"
+                    if token not in negated_hosts:
+                        negated_hosts.append(token)
+                if not args and "!Host" not in negated_hosts:
+                    negated_hosts.append("!Host")
+                continue
             for raw_host in args:
                 fqdn = normalize_fqdn(raw_host)
                 if fqdn and fqdn not in hosts:
@@ -187,14 +245,21 @@ def parse_traefik_rule(rule: str) -> dict[str, Any]:
                 if pat not in host_regexps:
                     host_regexps.append(pat)
         elif fn in ("Path", "PathPrefix"):
+            if negated:
+                continue
             for p in args:
                 if p not in paths:
                     paths.append(p)
+        elif fn not in _SUPPORTED_MATCHERS:
+            if fn not in unsupported:
+                unsupported.append(fn)
 
     return {
         "hosts": tuple(hosts),
         "paths": tuple(paths),
         "hostRegexps": tuple(host_regexps),
+        "negatedHosts": tuple(negated_hosts),
+        "unsupported": tuple(unsupported),
     }
 
 
@@ -347,6 +412,8 @@ def extract_traefik_routes(
         hosts: tuple[str, ...] = parsed_rule["hosts"]
         paths: tuple[str, ...] = parsed_rule["paths"]
         host_regexps: tuple[str, ...] = parsed_rule["hostRegexps"]
+        negated_hosts: tuple[str, ...] = parsed_rule["negatedHosts"]
+        unsupported: tuple[str, ...] = parsed_rule["unsupported"]
 
         upstreams, svc_err = _resolve_service_upstreams(
             service_ref,
@@ -356,8 +423,16 @@ def extract_traefik_routes(
         )
 
         reasons: list[str] = []
-        if host_regexps and not hosts:
-            reasons.append(f"host_regexp: {', '.join(host_regexps)}")
+        if host_regexps:
+            reasons.append(f"host_regexp: {', '.join(host_regexps)} (router {rname or '<unnamed>'})")
+        if negated_hosts:
+            reasons.append(
+                f"negated_host: {', '.join(negated_hosts)} (router {rname or '<unnamed>'})"
+            )
+        if unsupported:
+            reasons.append(
+                f"unsupported_matcher: {', '.join(unsupported)} (router {rname or '<unnamed>'})"
+            )
         if svc_err:
             reasons.append(svc_err)
         unresolved = "; ".join(reasons) if reasons else None

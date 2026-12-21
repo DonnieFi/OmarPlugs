@@ -16,9 +16,11 @@ Pure Python 3 standard library only.
 """
 from __future__ import annotations
 
+import heapq
 import math
 import os
 import statistics
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -30,6 +32,7 @@ HISTORY_SCHEMA_VERSION = 3
 DEFAULT_RETENTION_HOURS = 24
 DEFAULT_CADENCE_SEC = 30
 DEFAULT_MAX_EXPORT_POINTS = 48
+DEFAULT_MAX_SUBJECTS = 1024
 MIN_STATS_VALID_SAMPLES = 2
 
 SERIES_NAMES: tuple[str, ...] = (
@@ -157,12 +160,14 @@ def empty_history_v3(
     *,
     retention_hours: int = DEFAULT_RETENTION_HOURS,
     cadence_sec: int = DEFAULT_CADENCE_SEC,
+    max_subjects: int = DEFAULT_MAX_SUBJECTS,
 ) -> dict[str, Any]:
     """Return a clean, empty v3 separated time-series store."""
     return {
         "schemaVersion": HISTORY_SCHEMA_VERSION,
         "retentionHours": max(1, int(retention_hours)),
         "cadenceSec": max(1, int(cadence_sec)),
+        "maxSubjects": max(1, int(max_subjects)),
         "rttSeries": {},
         "dnsLatencySeries": {},
         "httpTtfbSeries": {},
@@ -174,6 +179,7 @@ def _ensure_store_shape(store: dict[str, Any]) -> dict[str, Any]:
     store.setdefault("schemaVersion", HISTORY_SCHEMA_VERSION)
     store.setdefault("retentionHours", DEFAULT_RETENTION_HOURS)
     store.setdefault("cadenceSec", DEFAULT_CADENCE_SEC)
+    store.setdefault("maxSubjects", DEFAULT_MAX_SUBJECTS)
     for name in SERIES_NAMES:
         val = store.get(name)
         if not isinstance(val, dict):
@@ -185,6 +191,8 @@ def _valid_sample(name: str, sample: Any) -> bool:
     if not isinstance(sample, dict) or _parse_ts(sample.get("ts")) is None:
         return False
     if name == "rttSeries" and sample.get("kind", "icmp") not in ("icmp", "tcp"):
+        return False
+    if name != "httpTtfbSeries" and "code" in sample:
         return False
     if name == "httpTtfbSeries":
         code = sample.get("code")
@@ -208,9 +216,14 @@ def load_history_v3(path: Path | None = None) -> dict[str, Any]:
         # Do not silently mix legacy v1/v2 conflated samples into v3 rings.
         return empty_history_v3()
     _ensure_store_shape(raw)
-    for field, default in (("cadenceSec", DEFAULT_CADENCE_SEC), ("retentionHours", DEFAULT_RETENTION_HOURS)):
+    for field, default in (("cadenceSec", DEFAULT_CADENCE_SEC),
+                           ("retentionHours", DEFAULT_RETENTION_HOURS),
+                           ("maxSubjects", DEFAULT_MAX_SUBJECTS)):
         if type(raw[field]) is not int or not 1 <= raw[field] <= 86400:
             raw[field] = default
+    fastest = raw.get("minCadenceSec")
+    if type(fastest) is not int or not 1 <= fastest <= raw["cadenceSec"]:
+        raw["minCadenceSec"] = raw["cadenceSec"]
     for name in SERIES_NAMES:
         valid = {}
         for sid, samples in raw[name].items():
@@ -223,6 +236,7 @@ def load_history_v3(path: Path | None = None) -> dict[str, Any]:
                     sample["ts"] = _format_ts(sample["ts"])
                 valid[sid] = cleaned
         raw[name] = valid
+    _evict_inactive(raw)
     return raw
 
 
@@ -243,6 +257,34 @@ def _max_samples_cap(retention_hours: float, cadence_sec: int) -> int:
     return max(96, expected + 64)
 
 
+def _evict_inactive(store: dict[str, Any]) -> None:
+    """Count each ID once across domains and evict least recently observed IDs first."""
+    budget = store["maxSubjects"]
+    if sum(len(store[name]) for name in SERIES_NAMES) <= budget:
+        return
+    latest: dict[str, str] = {}
+    for name in SERIES_NAMES:
+        for sid, samples in store[name].items():
+            if samples:
+                latest[sid] = max(latest.get(sid, ""), samples[-1]["ts"])
+    for sid in sorted(latest, key=lambda key: (latest[key], key))[:max(0, len(latest) - budget)]:
+        for name in SERIES_NAMES:
+            store[name].pop(sid, None)
+
+
+def _append(store: dict[str, Any], name: str, sid: str, sample: dict[str, Any]) -> None:
+    # Keep canonical UTC timestamps sorted, including when backfilling older samples.
+    series = store[name]
+    new_subject = sid not in series
+    samples = series.setdefault(sid, [])
+    if samples and samples[-1]["ts"] > sample["ts"]:
+        samples.insert(bisect_right(samples, sample["ts"], key=lambda s: s["ts"]), sample)
+    else:
+        samples.append(sample)
+    if new_subject:
+        _evict_inactive(store)
+
+
 def prune_history(
     store: dict[str, Any],
     *,
@@ -256,34 +298,25 @@ def prune_history(
         if retention_hours is not None
         else (store.get("retentionHours") or DEFAULT_RETENTION_HOURS)
     )
-    cadence = int(store.get("cadenceSec") or DEFAULT_CADENCE_SEC)
+    # A slower cadence must not truncate faster samples still inside the window.
+    cadence = min(store["cadenceSec"], store.get("minCadenceSec", store["cadenceSec"]))
     now_dt = _parse_ts(now) if now is not None else datetime.now(timezone.utc)
     if now_dt is None:
         now_dt = datetime.now(timezone.utc)
-    cutoff = now_dt - timedelta(hours=max(0.0, retention))
+    cutoff_dt = now_dt - timedelta(hours=max(0.0, retention))
+    if cutoff_dt.microsecond:
+        cutoff_dt += timedelta(seconds=1)
+    cutoff = _format_ts(cutoff_dt)
     cap = _max_samples_cap(retention, cadence)
-
     for series_name in SERIES_NAMES:
-        bucket_map = store[series_name]
-        for subject_id, samples in list(bucket_map.items()):
-            if not isinstance(samples, list):
-                del bucket_map[subject_id]
-                continue
-            kept: list[dict[str, Any]] = []
-            for sample in samples:
-                if not isinstance(sample, dict):
-                    continue
-                sample_dt = _parse_ts(sample.get("ts"))
-                if sample_dt is None:
-                    continue
-                if sample_dt >= cutoff:
-                    kept.append(sample)
-            if len(kept) > cap:
-                kept = kept[-cap:]
-            if kept:
-                bucket_map[subject_id] = kept
-            else:
-                del bucket_map[subject_id]
+        series = store[series_name]
+        for sid, samples in list(series.items()):
+            # Avoid re-parsing the entire day of samples on every ten-second tick.
+            start = bisect_left(samples, cutoff, key=lambda s: s["ts"])
+            del samples[:max(start, len(samples) - cap)]
+            if not samples:
+                del series[sid]
+    _evict_inactive(store)
     return store
 
 
@@ -321,7 +354,7 @@ def record_rtt(
     sample: dict[str, Any] = {"ts": stamp, "ms": val}
     if kind != "icmp":
         sample["kind"] = kind
-    store["rttSeries"].setdefault(sid, []).append(sample)
+    _append(store, "rttSeries", sid, sample)
     if auto_prune:
         prune_history(store, now=now or stamp)
     return sample
@@ -344,7 +377,7 @@ def record_dns_latency(
     stamp = _format_ts(ts)
     val = _clean_non_negative_float(ms, field_name="ms")
     sample: dict[str, Any] = {"ts": stamp, "ms": val}
-    store["dnsLatencySeries"].setdefault(rid, []).append(sample)
+    _append(store, "dnsLatencySeries", rid, sample)
     if auto_prune:
         prune_history(store, now=now or stamp)
     return sample
@@ -369,7 +402,7 @@ def record_http_ttfb(
     val = _clean_non_negative_float(ms, field_name="ms")
     status_code = _clean_http_code(code)
     sample: dict[str, Any] = {"ts": stamp, "ms": val, "code": status_code}
-    store["httpTtfbSeries"].setdefault(tid, []).append(sample)
+    _append(store, "httpTtfbSeries", tid, sample)
     if auto_prune:
         prune_history(store, now=now or stamp)
     return sample
@@ -398,7 +431,7 @@ def record_byte_rate(
         "rxBytesPerSec": rx,
         "txBytesPerSec": tx,
     }
-    store["byteRateSeries"].setdefault(sid, []).append(sample)
+    _append(store, "byteRateSeries", sid, sample)
     if auto_prune:
         prune_history(store, now=now or stamp)
     return sample
@@ -444,6 +477,12 @@ def ingest_snapshot_telemetry(
     meta = snapshot.get("meta") if isinstance(snapshot.get("meta"), dict) else {}
     stamp = _format_ts(ts or meta.get("collectedAt"))
 
+    cadence = meta.get("cadenceSec")
+    if type(cadence) is int and cadence > 0:
+        previous = store.get("minCadenceSec", store["cadenceSec"])
+        store["minCadenceSec"] = min(cadence, previous) if any(store[n] for n in SERIES_NAMES) else cadence
+        store["cadenceSec"] = cadence
+
     # 1. Host ICMP/TCP RTT (never HTTP TTFB)
     for host_id, rtt_val in (host_rtts_ms or {}).items():
         if isinstance(rtt_val, dict):
@@ -459,14 +498,16 @@ def ingest_snapshot_telemetry(
             record_rtt(store, host_id, rtt_val, ts=stamp, auto_prune=False)
 
     # 2. Direct resolver query RTT
-    for resolver in snapshot.get("resolvers") or []:
+    resolvers = {str(r["id"]): r for r in snapshot.get("resolvers") or () if isinstance(r, dict) and r.get("id")}
+    for resolver in resolvers.values():
         if not isinstance(resolver, dict):
             continue
         rid = str(resolver.get("id") or "").strip()
         if not rid:
             continue
         status = str(resolver.get("status") or "").lower()
-        rtt = resolver.get("rttMs") if status == "ok" else None
+        healthy = status == "ok" and resolver.get("fresh") is not False and resolver.get("accessible") is not False
+        rtt = resolver.get("rttMs") if healthy else None
         record_dns_latency(store, rid, rtt, ts=stamp, auto_prune=False)
 
     # 3. HTTP proxy probe TTFB (strictly separated)
@@ -489,7 +530,7 @@ def ingest_snapshot_telemetry(
             continue
         rx = _extract_finite_number(iface.get("rxBytesPerSec"))
         tx = _extract_finite_number(iface.get("txBytesPerSec"))
-        if rx is None and tx is None:
+        if rx is None and tx is None and hid not in store["byteRateSeries"]:
             continue
         observed_rate_hosts.add(hid)
         if rx is not None and rx >= 0:
@@ -506,6 +547,18 @@ def ingest_snapshot_telemetry(
             auto_prune=False,
         )
 
+    # Mark disappearance once. Repeated absence must not keep retired IDs alive.
+    observed = {
+        "rttSeries": set(host_rtts_ms or {}),
+        "dnsLatencySeries": set(resolvers),
+        "httpTtfbSeries": {k for k, v in (http_probes or {}).items() if isinstance(v, dict)},
+        "byteRateSeries": observed_rate_hosts,
+    }
+    for name, ids in observed.items():
+        for sid in store[name].keys() - ids:
+            last = store[name][sid][-1]
+            if any(last.get(k) is not None for k in ("ms", "code", "rxBytesPerSec", "txBytesPerSec")):
+                record_gap(store, name, sid, ts=stamp, auto_prune=False)
     return prune_history(store, now=stamp)
 
 
@@ -582,98 +635,65 @@ def byte_rate_stats(
 # ---------------------------------------------------------------------------
 
 
-def _partition_indices(total: int, buckets: int) -> list[tuple[int, int]]:
-    out: list[tuple[int, int]] = []
-    for i in range(buckets):
-        start = (i * total) // buckets
-        end = ((i + 1) * total) // buckets
-        if end > start:
-            out.append((start, end))
-    return out
-
-
-def _downsample_scalar_series(
-    samples: list[dict[str, Any]],
-    max_points: int,
-    *,
-    include_code: bool = False,
+def _downsample(
+    samples: list[dict[str, Any]], max_points: int, fields: tuple[str, ...] = ("ms",),
 ) -> list[dict[str, Any]]:
+    """Select real observations in time order, preserving their paired values."""
     if max_points <= 0:
         return []
     if len(samples) <= max_points:
         return [dict(s) for s in samples]
 
-    buckets = _partition_indices(len(samples), max_points)
-    out: list[dict[str, Any]] = []
-    for b_idx, (start, end) in enumerate(buckets):
-        chunk = samples[start:end]
-        if b_idx == len(buckets) - 1:
-            # Preserve exact latest observation at the right edge of the chart.
-            out.append(dict(chunk[-1]))
-            continue
-        valid = [s for s in chunk if _extract_finite_number(s.get("ms")) is not None]
-        if not valid:
-            # Entire bucket is unobserved: preserve null gap honestly!
-            gap: dict[str, Any] = {"ts": chunk[-1]["ts"], "ms": None}
-            if include_code:
-                codes = [s.get("code") for s in chunk if s.get("code") is not None]
-                gap["code"] = codes[-1] if codes else None
-            elif "kind" in chunk[-1]:
-                gap["kind"] = chunk[-1]["kind"]
-            out.append(gap)
-            continue
-        if include_code:
-            failing = [
-                s for s in valid
-                if s.get("code") is not None and (int(s["code"]) == 0 or int(s["code"]) >= 400)
-            ]
-            pool = failing if failing else valid
-            chosen = max(pool, key=lambda s: float(s["ms"]))
-            out.append({"ts": chosen["ts"], "ms": chosen["ms"], "code": chosen.get("code")})
-        else:
-            chosen = max(valid, key=lambda s: float(s["ms"]))
-            point: dict[str, Any] = {"ts": chosen["ts"], "ms": chosen["ms"]}
-            if "kind" in chosen:
-                point["kind"] = chosen["kind"]
-            out.append(point)
-    return out
+    # Reserve the right edge independently. Failures can have no latency at all.
+    last = len(samples) - 1
+    selected = {last}
+    failures, starts, ends, peaks, lows = [], [], [], [], []
+    failing = False
+    for i, sample in enumerate(samples):
+        code = sample.get("code")
+        failed = code is not None and (code == 0 or code >= 400)
+        if failed and not failing:
+            failures.append(i)
+        failing = failed
+    for field in fields:
+        values = [s[field] for s in samples]
+        valid = [i for i, v in enumerate(values) if v is not None]
+        if valid:
+            high, low = max(valid, key=values.__getitem__), min(valid, key=values.__getitem__)
+            if high != low:
+                peaks.append(high)
+                lows.append(low)
+        for i, value in enumerate(values):
+            if value is None:
+                if i == 0 or values[i - 1] is not None:
+                    starts.append(i)
+                if i == last or values[i + 1] is not None:
+                    ends.append(i)
 
+    for idx in (failures[:1] + peaks + starts + failures[1:] + ends + [0] + lows):
+        if len(selected) >= max_points:
+            break
+        selected.add(idx)
 
-def _downsample_byte_rate_series(
-    samples: list[dict[str, Any]],
-    max_points: int,
-) -> list[dict[str, Any]]:
-    if max_points <= 0:
-        return []
-    if len(samples) <= max_points:
-        return [dict(s) for s in samples]
+    # Fill remaining slots by splitting the widest interval at a local peak
+    # near its midpoint. Flat stretches (including long gaps) split evenly.
+    ordered = sorted(selected)
+    intervals = [(a - b, a, b) for a, b in zip(ordered, ordered[1:]) if b - a > 1]
+    heapq.heapify(intervals)
+    while len(selected) < max_points and intervals:
+        _, left, right = heapq.heappop(intervals)
+        mid = (left + right) // 2
+        radius = (right - left) // 4
 
-    buckets = _partition_indices(len(samples), max_points)
-    out: list[dict[str, Any]] = []
-    for b_idx, (start, end) in enumerate(buckets):
-        chunk = samples[start:end]
-        if b_idx == len(buckets) - 1:
-            out.append(dict(chunk[-1]))
-            continue
-        rx_vals = [
-            v for s in chunk
-            if (v := _extract_finite_number(s.get("rxBytesPerSec"))) is not None
-        ]
-        tx_vals = [
-            v for s in chunk
-            if (v := _extract_finite_number(s.get("txBytesPerSec"))) is not None
-        ]
-        if not rx_vals and not tx_vals:
-            out.append({"ts": chunk[-1]["ts"], "rxBytesPerSec": None, "txBytesPerSec": None})
-            continue
-        out.append(
-            {
-                "ts": chunk[-1]["ts"],
-                "rxBytesPerSec": round(sum(rx_vals) / len(rx_vals), 2) if rx_vals else None,
-                "txBytesPerSec": round(sum(tx_vals) / len(tx_vals), 2) if tx_vals else None,
-            }
-        )
-    return out
+        def rank(i: int) -> tuple[float, int]:
+            return max((samples[i][f] or 0) for f in fields), -abs(i - mid)
+
+        pivot = max(range(mid - radius, mid + radius + 1), key=rank)
+        selected.add(pivot)
+        for a, b in ((left, pivot), (pivot, right)):
+            if b - a > 1:
+                heapq.heappush(intervals, (a - b, a, b))
+    return [dict(samples[i]) for i in sorted(selected)]
 
 
 def _select_keys(series_map: dict[str, list[dict[str, Any]]], allowed_ids: set[str] | None) -> list[str]:
@@ -703,14 +723,20 @@ def export_snapshot_history(
         Maximum exported points per series (default 48). Downsamples longer
         24h histories without erasing ``None`` gaps or masking spikes.
     now:
-        Optional reference timestamp for pruning prior to export.
+        Pruning reference timestamp, defaulting to the current UTC time.
     include_stats:
         When ``True``, attaches ``stats`` computed over the full un-downsampled
         24h window (omitting any subject with fewer than 2 valid samples).
     """
-    _ensure_store_shape(store)
-    if now is not None:
-        prune_history(store, now=now)
+    reference = _parse_ts(now) or datetime.now(timezone.utc)
+    prune_history(store, now=reference)
+    end = _format_ts(reference)
+
+    def window(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # Historical exports must not include or delete later observations.
+        if samples and samples[-1]["ts"] > end:
+            return samples[:bisect_right(samples, end, key=lambda s: s["ts"])]
+        return samples
 
     allowed = {str(i) for i in ids if i} if ids is not None else None
     window_hours = int(store.get("retentionHours") or DEFAULT_RETENTION_HOURS)
@@ -726,10 +752,10 @@ def export_snapshot_history(
     byte_stats: dict[str, dict[str, Any]] = {}
 
     for sid in _select_keys(store["rttSeries"], allowed):
-        raw_samples = store["rttSeries"][sid]
+        raw_samples = window(store["rttSeries"][sid])
         if not raw_samples:
             continue
-        sampled = _downsample_scalar_series(raw_samples, max_points, include_code=False)
+        sampled = _downsample(raw_samples, max_points)
         rtt_out[sid] = [
             {
                 "ts": p["ts"],
@@ -745,10 +771,10 @@ def export_snapshot_history(
                 rtt_stats[sid] = st
 
     for rid in _select_keys(store["dnsLatencySeries"], allowed):
-        raw_samples = store["dnsLatencySeries"][rid]
+        raw_samples = window(store["dnsLatencySeries"][rid])
         if not raw_samples:
             continue
-        sampled = _downsample_scalar_series(raw_samples, max_points, include_code=False)
+        sampled = _downsample(raw_samples, max_points)
         dns_out[rid] = [{"ts": p["ts"], "ms": p["ms"]} for p in sampled]
         if include_stats:
             st = series_stats(raw_samples, value_key="ms")
@@ -756,10 +782,10 @@ def export_snapshot_history(
                 dns_stats[rid] = st
 
     for tid in _select_keys(store["httpTtfbSeries"], allowed):
-        raw_samples = store["httpTtfbSeries"][tid]
+        raw_samples = window(store["httpTtfbSeries"][tid])
         if not raw_samples:
             continue
-        sampled = _downsample_scalar_series(raw_samples, max_points, include_code=True)
+        sampled = _downsample(raw_samples, max_points)
         http_out[tid] = [{"ts": p["ts"], "ms": p["ms"], "code": p.get("code")} for p in sampled]
         if include_stats:
             st = series_stats(raw_samples, value_key="ms")
@@ -767,10 +793,10 @@ def export_snapshot_history(
                 http_stats[tid] = st
 
     for sid in _select_keys(store["byteRateSeries"], allowed):
-        raw_samples = store["byteRateSeries"][sid]
+        raw_samples = window(store["byteRateSeries"][sid])
         if not raw_samples:
             continue
-        byte_out[sid] = _downsample_byte_rate_series(raw_samples, max_points)
+        byte_out[sid] = _downsample(raw_samples, max_points, ("rxBytesPerSec", "txBytesPerSec"))
         if include_stats:
             st = byte_rate_stats(raw_samples)
             if st is not None:

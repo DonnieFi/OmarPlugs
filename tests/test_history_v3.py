@@ -28,6 +28,7 @@ from collectors.history_v3 import (
     save_history_v3,
     series_stats,
 )
+from collectors.providers import NeighborObservation, ObservationBatch, ResolverStatusObservation
 from collectors.snapshot import build_snapshot_v3, validate_snapshot_v3
 
 BASE_DT = datetime(2026, 12, 21, 15, 0, 0, tzinfo=timezone.utc)
@@ -186,13 +187,91 @@ class TestHistoryV3(unittest.TestCase):
         self.assertIsNone(store["httpTtfbSeries"]["route:git.lan"][0]["ms"])
         self.assertIsNone(store["byteRateSeries"]["host:deba"][0]["rxBytesPerSec"])
 
-        exported = export_snapshot_history(store, ["host:deba"], max_points=12)
+        exported = export_snapshot_history(store, ["host:deba"], max_points=12, now=BASE_DT)
         pts = exported["rttSeries"]["host:deba"]
         self.assertEqual(len(pts), 12)
         # Middle gap buckets must remain explicit None (never interpolated across!)
         null_indices = [idx for idx, p in enumerate(pts) if p["ms"] is None and p["rttMs"] is None]
         self.assertGreaterEqual(len(null_indices), 3)
         self.assertTrue(all(3 <= idx <= 8 for idx in null_indices))
+
+    def test_downsample_preserves_short_gaps_spikes_failures_and_latest(self):
+        store = empty_history_v3()
+        for i, value in enumerate((1, None, 1, 1, 1, 1, 900, 1)):
+            stamp = BASE_DT - timedelta(seconds=7 - i)
+            record_rtt(store, "host:a", value, ts=stamp)
+            record_dns_latency(store, "dns", value, ts=stamp)
+            record_http_ttfb(store, "route", value, code=0 if value is None else 200, ts=stamp)
+            record_byte_rate(store, "host:a", value, 800 if i == 5 else 2, ts=stamp)
+        result = export_snapshot_history(store, max_points=4, now=BASE_DT)
+        for series, sid in (("rttSeries", "host:a"), ("dnsLatencySeries", "dns"), ("httpTtfbSeries", "route")):
+            points = result[series][sid]
+            self.assertEqual([p["ms"] for p in points], [1, None, 900, 1])
+            self.assertEqual(points[-1]["ts"], _iso(BASE_DT))
+        self.assertEqual(result["httpTtfbSeries"]["route"][1]["code"], 0)
+        rates = result["byteRateSeries"]["host:a"]
+        self.assertEqual([(p["rxBytesPerSec"], p["txBytesPerSec"]) for p in rates],
+                         [(None, 2), (1, 800), (900, 2), (1, 2)])
+        self.assertEqual(export_snapshot_history(store, now=BASE_DT, max_points=1)["byteRateSeries"]["host:a"],
+                         [rates[-1]])
+
+    def test_ingest_missing_measurements_clear_current_in_all_domains(self):
+        store = empty_history_v3()
+        for i in (1, 2, None):
+            ingest_snapshot_telemetry(
+                store, {"interfaces": [{"hostId": "h", "rxBytesPerSec": i, "txBytesPerSec": i}],
+                        "resolvers": [{"id": "d", "status": "ok", "rttMs": i}] if i else []},
+                host_rtts_ms={"h": i} if i else {}, http_probes={"p": {"ms": i, "code": 200}} if i else {},
+                ts=BASE_DT - timedelta(seconds=3 - (i or 3)),
+            )
+        stats = export_snapshot_history(store, now=BASE_DT)["stats"]
+        for series in (stats["rtt"]["h"], stats["dnsLatency"]["d"], stats["httpTtfb"]["p"],
+                       stats["byteRate"]["h"]["rx"], stats["byteRate"]["h"]["tx"]):
+            self.assertIsNone(series["current"])
+            self.assertEqual(series["validCount"], 2)
+
+    def test_ten_second_cadence_keeps_full_day_across_slowdown_and_reload(self):
+        store = empty_history_v3()
+        for i in range(8640):
+            ingest_snapshot_telemetry(store, {"meta": {"cadenceSec": 10}}, host_rtts_ms={"h": 1},
+                                      ts=BASE_DT - timedelta(seconds=(8640 - i) * 10))
+        self.assertEqual(store["cadenceSec"], 10)
+        ingest_snapshot_telemetry(store, {"meta": {"cadenceSec": 60}}, host_rtts_ms={"h": 2}, ts=BASE_DT)
+        self.assertEqual(store["cadenceSec"], 60)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = load_history_v3(save_history_v3(store, Path(tmp) / "history"))
+        result = export_snapshot_history(store, now=BASE_DT)
+        self.assertEqual(result["stats"]["rtt"]["h"]["validCount"], 8641)
+        self.assertEqual(store["rttSeries"]["h"][0]["ts"], _iso(BASE_DT - timedelta(days=1)))
+        prune_history(store, now=BASE_DT + timedelta(seconds=60))
+        self.assertEqual(len(store["rttSeries"]["h"]), 8635)
+
+    def test_export_defaults_to_wall_clock_for_stale_store(self):
+        store = empty_history_v3()
+        record_rtt(store, "stale", 42, ts=datetime.now(timezone.utc) - timedelta(days=2))
+        self.assertEqual(export_snapshot_history(store)["rttSeries"], {})
+        self.assertEqual(store["rttSeries"], {})
+
+    def test_export_excludes_future_measurements_without_deleting_them(self):
+        store = empty_history_v3()
+        record_rtt(store, "h", 1, ts=BASE_DT)
+        record_rtt(store, "h", 2, ts=BASE_DT + timedelta(seconds=10))
+        exported = export_snapshot_history(store, now=BASE_DT)
+        self.assertEqual([s["ms"] for s in exported["rttSeries"]["h"]], [1])
+        self.assertNotIn("h", exported["stats"]["rtt"])
+        self.assertEqual(len(store["rttSeries"]["h"]), 2)
+
+    def test_subject_budget_evicts_inactive_id_across_all_domains(self):
+        store = empty_history_v3(max_subjects=2)
+        record_rtt(store, "old", 1, ts=BASE_DT)
+        record_byte_rate(store, "old", 1, 2, ts=BASE_DT)
+        record_dns_latency(store, "dns", 1, ts=BASE_DT + timedelta(seconds=1))
+        self.assertIn("old", store["rttSeries"])
+        record_http_ttfb(store, "http", 1, ts=BASE_DT + timedelta(seconds=2))
+        self.assertEqual(store["rttSeries"], {})
+        self.assertEqual(store["byteRateSeries"], {})
+        self.assertIn("http", store["httpTtfbSeries"])
+        self.assertIn("dns", store["dnsLatencySeries"])
 
     def test_series_stats_median_peak_min_current_and_min_valid_omission(self) -> None:
         # < 2 valid samples MUST omit chart stats (return None)
@@ -294,9 +373,27 @@ class TestHistoryV3(unittest.TestCase):
         self.assertEqual(exported["stats"]["dnsLatency"]["resolver:192.168.1.7"]["median"], 1.4)
         self.assertEqual(exported["stats"]["httpTtfb"]["route:git.lan"]["peak"], 45.0)
 
-        # Must validate 100% cleanly inside Snapshot v3
-        snap = build_snapshot_v3([], collected_at=_iso(BASE_DT), history=exported)
+        # Exercise real host references and nested units on a populated snapshot.
+        ts = _iso(BASE_DT)
+        network = ObservationBatch(
+            source_id="local:network", provider_kind="network", started_at=ts, finished_at=ts, status="ok",
+            observations=(NeighborObservation(ip="192.168.1.7", mac="00:23:24:6d:cf:1c", interface="eth0",
+                                              states=("REACHABLE",), source_id="local:network", observed_at=ts),),
+        )
+        dns = ObservationBatch(
+            source_id="local:dns", provider_kind="dns", started_at=ts, finished_at=ts, status="ok",
+            observations=(ResolverStatusObservation(resolver_id="resolver:192.168.1.7", address="192.168.1.7",
+                                                    name="suji", source_id="local:dns", observed_at=ts, rtt_ms=1.2),),
+        )
+        snap = build_snapshot_v3([network, dns], collected_at=ts)
+        hid = snap["hosts"][0]["id"]
+        populated = empty_history_v3()
+        ingest_snapshot_telemetry(populated, snap, host_rtts_ms={hid: 0.3})
+        snap["history"] = export_snapshot_history(populated, now=snap["meta"]["collectedAt"])
         self.assertEqual(validate_snapshot_v3(snap), [])
+        self.assertEqual(set(snap["history"]["rttSeries"]), {hid})
+        self.assertEqual(snap["history"]["rttSeries"][hid][0]["rttMs"], 0.3)
+        self.assertEqual(set(snap["history"]["dnsLatencySeries"]), {r["id"] for r in snap["resolvers"]})
 
     def test_ingest_snapshot_telemetry_routes_all_four_series_without_conflation(self) -> None:
         store = empty_history_v3()

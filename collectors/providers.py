@@ -4,22 +4,29 @@ All providers are strictly read-only observers. No provider protocol, base
 class, or registry exposes configuration mutation or write operations.
 
 Provider families:
-  - DnsProvider:     local DNS records, DHCP leases, resolver health/status
-                     (e.g. /etc/hosts, resolvectl, Pi-hole v6, AdGuard Home,
-                     Technitium, UniFi DNS policies).
-  - ProxyProvider:   reverse-proxy virtual hosts and upstream dials
-                     (e.g. Caddy, Traefik, Nginx Proxy Manager, HAProxy).
-  - NetworkProvider: local interfaces, L2 neighbors, controller clients,
-                     mDNS/DNS-SD advertisements, overlay peers.
+  - DnsProvider:      local DNS records, DHCP leases, resolver health/status
+                      (e.g. /etc/hosts, resolvectl, Pi-hole v6, AdGuard Home,
+                      Technitium, UniFi DNS policies).
+  - ProxyProvider:    reverse-proxy virtual hosts and upstream dials
+                      (e.g. Caddy, Traefik, Nginx Proxy Manager, HAProxy).
+  - NetworkProvider:  local interfaces, L2 neighbors, controller clients,
+                      mDNS/DNS-SD advertisements, overlay peers.
+  - ExternalProvider: external / public endpoints independent of LAN hosts
+                      (e.g. Cloudflare Workers/Tunnels, Tailscale Funnel,
+                      Modal, Fly).
 """
 from __future__ import annotations
 
+import threading
+import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from concurrent.futures import Future, wait
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Iterable, Literal, Union
+from types import MappingProxyType
+from typing import Any, Callable, Iterable, Literal, Mapping, Union
 
-ProviderKind = Literal["dns", "proxy", "network"]
+ProviderKind = Literal["dns", "proxy", "network", "external"]
 ProviderStatus = Literal[
     "ok",
     "partial",
@@ -39,7 +46,7 @@ RecordOrigin = Literal[
     "hosts_file",
 ]
 
-VALID_PROVIDER_KINDS: frozenset[str] = frozenset({"dns", "proxy", "network"})
+VALID_PROVIDER_KINDS: frozenset[str] = frozenset({"dns", "proxy", "network", "external"})
 VALID_PROVIDER_STATUSES: frozenset[str] = frozenset(
     {"ok", "partial", "auth_failed", "unreachable", "rate_limited", "stale", "disabled"}
 )
@@ -54,9 +61,60 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def sanitize_provider_error(exc: BaseException) -> str:
+    """Exception messages can contain arbitrary credentials, even on line one."""
+    return type(exc).__name__ if type(exc).__module__ == "builtins" else "ProviderError"
+
+
+def run_with_deadline(fn: Callable, items: list, workers: int, timeout_s: float | None) -> list[Future]:
+    """Run bounded parallel jobs, returning futures in order, cancelling queued work.
+
+    NSS calls cannot be interrupted. ThreadPoolExecutor joins running workers
+    at interpreter exit, so use daemon workers to bound CLI latency too.
+    """
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
+    futures = [Future() for _ in items]
+    jobs = iter(zip(futures, items))
+    lock = threading.Lock()
+
+    def worker() -> None:
+        while True:
+            with lock:
+                job = next(jobs, None)
+            if job is None or (deadline is not None and time.monotonic() >= deadline):
+                return
+            future, item = job
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                future.set_result(fn(item))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+    for _ in range(min(workers, len(items))):
+        threading.Thread(target=worker, daemon=True).start()
+    remaining = None if deadline is None else max(0, deadline - time.monotonic())
+    _, pending = wait(futures, timeout=remaining)
+    for future in pending:
+        future.cancel()
+    return futures
+
+
 def _validate_provenance(value: str) -> None:
     if value not in VALID_PROVENANCES:
         raise ValueError(f"invalid provenance {value!r}; expected one of {sorted(VALID_PROVENANCES)}")
+
+
+def _freeze_mapping(value: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if not value:
+        return MappingProxyType({})
+    return MappingProxyType({str(k): v for k, v in value.items()})
+
+
+def _freeze_dict_tuple(items: Iterable[Mapping[str, Any]] | None) -> tuple[Mapping[str, Any], ...]:
+    if not items:
+        return ()
+    return tuple(MappingProxyType(dict(item)) for item in items)
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +137,8 @@ class DnsRecordObservation:
     scope: str = "lan"
     provenance: str = "configured"
     record_id: str | None = None
+    resolver_id: str | None = None
+    view: str | None = None
 
     def __post_init__(self) -> None:
         _validate_provenance(self.provenance)
@@ -89,10 +149,15 @@ class DnsRecordObservation:
     def kind(self) -> str:
         return "dns_record"
 
+    @property
+    def observation_kind(self) -> str:
+        return "dns_record"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "kind": self.kind,
             "recordId": self.record_id,
+            "resolverId": self.resolver_id,
             "owner": self.owner,
             "type": self.record_type,
             "value": self.value,
@@ -100,6 +165,7 @@ class DnsRecordObservation:
             "enabled": self.enabled,
             "origin": self.origin,
             "scope": self.scope,
+            "view": self.view,
             "sourceId": self.source_id,
             "observedAt": self.observed_at,
             "provenance": self.provenance,
@@ -126,6 +192,10 @@ class DhcpLeaseObservation:
 
     @property
     def kind(self) -> str:
+        return "dhcp_lease"
+
+    @property
+    def observation_kind(self) -> str:
         return "dhcp_lease"
 
     def to_dict(self) -> dict[str, Any]:
@@ -155,6 +225,7 @@ class ResolverStatusObservation:
     name: str | None = None
     port: int = 53
     interface: str | None = None
+    scope: str = "link"
     is_current: bool = False
     accessible: bool | None = None
     status: str = "ok"
@@ -167,9 +238,14 @@ class ResolverStatusObservation:
 
     def __post_init__(self) -> None:
         _validate_provenance(self.provenance)
+        object.__setattr__(self, "search_domains", tuple(self.search_domains))
 
     @property
     def kind(self) -> str:
+        return "resolver_status"
+
+    @property
+    def observation_kind(self) -> str:
         return "resolver_status"
 
     def to_dict(self) -> dict[str, Any]:
@@ -180,6 +256,7 @@ class ResolverStatusObservation:
             "address": self.address,
             "port": self.port,
             "interface": self.interface,
+            "scope": self.scope,
             "isCurrent": self.is_current,
             "accessible": self.accessible,
             "status": self.status,
@@ -228,9 +305,16 @@ class ProxyRouteObservation:
 
     def __post_init__(self) -> None:
         _validate_provenance(self.provenance)
+        object.__setattr__(self, "host_patterns", tuple(self.host_patterns))
+        object.__setattr__(self, "path_patterns", tuple(self.path_patterns))
+        object.__setattr__(self, "upstreams", tuple(self.upstreams))
 
     @property
     def kind(self) -> str:
+        return "proxy_route"
+
+    @property
+    def observation_kind(self) -> str:
         return "proxy_route"
 
     def to_dict(self) -> dict[str, Any]:
@@ -242,6 +326,64 @@ class ProxyRouteObservation:
             "upstreams": [u.to_dict() for u in self.upstreams],
             "proxyHostIp": self.proxy_host_ip,
             "unresolved": self.unresolved,
+            "sourceId": self.source_id,
+            "observedAt": self.observed_at,
+            "provenance": self.provenance,
+        }
+
+
+@dataclass(frozen=True)
+class ExternalEndpointObservation:
+    """A normalized external/public endpoint (Workers, Tunnels, Funnel, Modal, etc.).
+
+    External endpoints can exist independently of LAN hosts, local proxies, and
+    local IP addresses, while optionally linking to an internal origin host via
+    ``origin_ref`` or ``upstreams``.
+    """
+
+    endpoint_id: str
+    source_id: str
+    platform: str
+    observed_at: str
+    account: str | None = None
+    environment: str | None = None
+    kind: str = "service"
+    hostname: str | None = None
+    url: str | None = None
+    origin_ref: str | None = None
+    upstreams: tuple[ProxyUpstream, ...] = ()
+    status: str = "ok"
+    provenance: str = "observed"
+
+    def __post_init__(self) -> None:
+        _validate_provenance(self.provenance)
+        normalized_upstreams: list[ProxyUpstream] = []
+        for item in self.upstreams:
+            if isinstance(item, ProxyUpstream):
+                normalized_upstreams.append(item)
+            elif isinstance(item, str):
+                normalized_upstreams.append(ProxyUpstream(dial=item))
+            else:
+                raise TypeError(f"upstream must be ProxyUpstream or str, got {type(item).__name__}")
+        object.__setattr__(self, "upstreams", tuple(normalized_upstreams))
+
+    @property
+    def observation_kind(self) -> str:
+        return "external_endpoint"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "observationKind": self.observation_kind,
+            "id": self.endpoint_id,
+            "platform": self.platform,
+            "account": self.account,
+            "environment": self.environment,
+            "kind": self.kind,
+            "hostname": self.hostname,
+            "url": self.url,
+            "originRef": self.origin_ref,
+            "upstreams": [u.to_dict() for u in self.upstreams],
+            "status": self.status,
             "sourceId": self.source_id,
             "observedAt": self.observed_at,
             "provenance": self.provenance,
@@ -264,9 +406,14 @@ class NeighborObservation:
 
     def __post_init__(self) -> None:
         _validate_provenance(self.provenance)
+        object.__setattr__(self, "states", tuple(self.states))
 
     @property
     def kind(self) -> str:
+        return "neighbor"
+
+    @property
+    def observation_kind(self) -> str:
         return "neighbor"
 
     def to_dict(self) -> dict[str, Any]:
@@ -307,16 +454,21 @@ class InterfaceObservation:
     tx_bytes: int | None = None
     rx_bytes_per_sec: float | None = None
     tx_bytes_per_sec: float | None = None
-    addresses: tuple[dict[str, Any], ...] = ()
+    addresses: tuple[Mapping[str, Any], ...] = ()
     default_gateway: str | None = None
     is_local_host: bool = True
     provenance: str = "observed"
 
     def __post_init__(self) -> None:
         _validate_provenance(self.provenance)
+        object.__setattr__(self, "addresses", _freeze_dict_tuple(self.addresses))
 
     @property
     def kind(self) -> str:
+        return "interface"
+
+    @property
+    def observation_kind(self) -> str:
         return "interface"
 
     def to_dict(self) -> dict[str, Any]:
@@ -371,6 +523,10 @@ class ClientObservation:
     def kind(self) -> str:
         return "client"
 
+    @property
+    def observation_kind(self) -> str:
+        return "client"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "kind": self.kind,
@@ -403,7 +559,7 @@ class MdnsObservation:
     host_target: str | None
     addresses: tuple[str, ...]
     port: int | None
-    txt: dict[str, str]
+    txt: Mapping[str, str]
     interface: str
     domain: str
     source_id: str
@@ -413,9 +569,15 @@ class MdnsObservation:
 
     def __post_init__(self) -> None:
         _validate_provenance(self.provenance)
+        object.__setattr__(self, "addresses", tuple(self.addresses))
+        object.__setattr__(self, "txt", _freeze_mapping(self.txt))
 
     @property
     def kind(self) -> str:
+        return "mdns"
+
+    @property
+    def observation_kind(self) -> str:
         return "mdns"
 
     def to_dict(self) -> dict[str, Any]:
@@ -441,12 +603,14 @@ DnsRecord = DnsRecordObservation
 DhcpLease = DhcpLeaseObservation
 ResolverStatus = ResolverStatusObservation
 ProxyRoute = ProxyRouteObservation
+ExternalEndpoint = ExternalEndpointObservation
 
 Observation = Union[
     DnsRecordObservation,
     DhcpLeaseObservation,
     ResolverStatusObservation,
     ProxyRouteObservation,
+    ExternalEndpointObservation,
     NeighborObservation,
     InterfaceObservation,
     ClientObservation,
@@ -466,7 +630,7 @@ class ObservationBatch:
     capabilities: tuple[str, ...] = ()
     error: str | None = None
     observations: tuple[Observation, ...] = ()
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.provider_kind not in VALID_PROVIDER_KINDS:
@@ -477,6 +641,9 @@ class ObservationBatch:
             raise ValueError(
                 f"invalid status {self.status!r}; expected one of {sorted(VALID_PROVIDER_STATUSES)}"
             )
+        object.__setattr__(self, "capabilities", tuple(self.capabilities))
+        object.__setattr__(self, "observations", tuple(self.observations))
+        object.__setattr__(self, "metadata", _freeze_mapping(self.metadata))
 
     def to_coverage_dict(self) -> dict[str, Any]:
         """Serialize source health and capability coverage for Snapshot v3."""
@@ -525,7 +692,7 @@ class BaseProvider(ABC):
     @property
     @abstractmethod
     def provider_kind(self) -> ProviderKind:
-        """Category of observations emitted ('dns', 'proxy', or 'network')."""
+        """Category of observations emitted ('dns', 'proxy', 'network', or 'external')."""
 
     @property
     def capabilities(self) -> tuple[str, ...]:
@@ -581,9 +748,43 @@ class NetworkProvider(BaseProvider, ABC):
         return "network"
 
 
+class ExternalProvider(BaseProvider, ABC):
+    """Read-only external endpoint provider contract.
+
+    Emits normalized ExternalEndpointObservation items for public or tunnelled
+    services (Cloudflare Workers/Tunnels, Tailscale Funnel, Modal, etc.).
+    """
+
+    @property
+    def provider_kind(self) -> ProviderKind:
+        return "external"
+
+
 # ---------------------------------------------------------------------------
 # Provider registry
 # ---------------------------------------------------------------------------
+
+
+def _validate_returned_batch(provider: BaseProvider, batch: Any) -> ObservationBatch:
+    if not isinstance(batch, ObservationBatch):
+        raise TypeError(
+            f"provider {provider.source_id!r} returned {type(batch).__name__} instead of ObservationBatch"
+        )
+    if batch.source_id != provider.source_id:
+        raise ValueError(
+            f"batch source_id {batch.source_id!r} does not match registered provider {provider.source_id!r}"
+        )
+    if batch.provider_kind != provider.provider_kind:
+        raise ValueError(
+            f"batch provider_kind {batch.provider_kind!r} does not match registered kind {provider.provider_kind!r}"
+        )
+    for obs in batch.observations:
+        if getattr(obs, "source_id", None) != provider.source_id:
+            raise ValueError(
+                f"observation source_id {getattr(obs, 'source_id', None)!r} does not match provider {provider.source_id!r}"
+            )
+    # A provider may have copied a raw exception into its batch.
+    return replace(batch, error="ProviderError") if batch.error else batch
 
 
 class ProviderRegistry:
@@ -634,46 +835,72 @@ class ProviderRegistry:
                 continue
             try:
                 results[sid] = dict(provider.probe())
+                if results[sid].get("error"):
+                    results[sid]["error"] = "ProviderError"
             except Exception as exc:
                 results[sid] = {
                     "sourceId": sid,
                     "providerKind": provider.provider_kind,
                     "available": False,
                     "capabilities": list(provider.capabilities),
-                    "error": f"{type(exc).__name__}: {exc}"[:240],
+                    "error": sanitize_provider_error(exc),
                 }
         return results
 
-    def collect_all(self, *, kinds: Iterable[str] | None = None) -> list[ObservationBatch]:
-        """Run every registered provider independently.
+    def _collect_one(self, provider: BaseProvider) -> ObservationBatch:
+        started = utc_now_iso()
+        try:
+            batch = provider.collect()
+            return _validate_returned_batch(provider, batch)
+        except Exception as exc:
+            return ObservationBatch(
+                source_id=provider.source_id,
+                provider_kind=provider.provider_kind,
+                started_at=started,
+                finished_at=utc_now_iso(),
+                status="unreachable",
+                capabilities=provider.capabilities,
+                error=sanitize_provider_error(exc),
+                observations=(),
+            )
 
-        One failing provider never blocks or invalidates other providers: any
-        unexpected exception is captured as an 'unreachable' ObservationBatch.
+    def collect_all(
+        self,
+        *,
+        kinds: Iterable[str] | None = None,
+        timeout_s: float | None = None,
+    ) -> list[ObservationBatch]:
+        """Run every registered provider independently with optional wall-clock deadline.
+
+        Providers execute concurrently when multiple providers are selected so
+        latencies do not compound sequentially. One failing or slow provider
+        never blocks or invalidates healthy sibling providers.
         """
         allowed = set(kinds) if kinds is not None else None
-        batches: list[ObservationBatch] = []
-        for sid, provider in self._providers.items():
-            if allowed is not None and provider.provider_kind not in allowed:
-                continue
-            started = utc_now_iso()
-            try:
-                batch = provider.collect()
-                if not isinstance(batch, ObservationBatch):
-                    raise TypeError(
-                        f"provider {sid!r} returned {type(batch).__name__} instead of ObservationBatch"
-                    )
-                batches.append(batch)
-            except Exception as exc:
-                batches.append(
-                    ObservationBatch(
-                        source_id=sid,
-                        provider_kind=provider.provider_kind,
-                        started_at=started,
-                        finished_at=utc_now_iso(),
-                        status="unreachable",
-                        capabilities=provider.capabilities,
-                        error=f"{type(exc).__name__}: {exc}"[:240],
-                        observations=(),
-                    )
-                )
-        return batches
+        selected = [
+            provider
+            for provider in self._providers.values()
+            if allowed is None or provider.provider_kind in allowed
+        ]
+        if not selected:
+            return []
+        if len(selected) == 1 and timeout_s is None:
+            return [self._collect_one(selected[0])]
+
+        started = utc_now_iso()
+        futures = run_with_deadline(self._collect_one, selected, 8, timeout_s)
+        results = []
+        for provider, future in zip(selected, futures):
+            if future.done() and not future.cancelled():
+                results.append(future.result())
+            else:
+                results.append(ObservationBatch(
+                    source_id=provider.source_id,
+                    provider_kind=provider.provider_kind,
+                    started_at=started,
+                    finished_at=utc_now_iso(),
+                    status="unreachable",
+                    capabilities=provider.capabilities,
+                    error="ProviderTimeout",
+                ))
+        return results

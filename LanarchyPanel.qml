@@ -52,6 +52,12 @@ Item {
         if (typeof cb === "function") cb()
     }
 
+    function closeHelp() {
+        if (!root.navigation.helpOpen) return
+        root.navigation.helpOpen = false
+        root.navigation.restorePanelFocusRequested()
+    }
+
     Connections {
         target: root.navigation
         function onCancelConfirmRequested() {
@@ -120,7 +126,7 @@ Item {
                 onTextKey: function(keyText, modifiers) {
                     if (modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return
                     if (root.navigation.helpOpen) {
-                        if (keyText === "?") root.navigation.helpOpen = false
+                        if (keyText === "?") root.closeHelp()
                         return
                     }
                     if (keyText === "1") root.navigation.setView("atlas")
@@ -128,7 +134,7 @@ Item {
                     else if (keyText === "3") root.navigation.setView("sources")
                     else if (keyText === "/") root.navigation.openFilter()
                     else if (keyText === "r" || keyText === "R") root.bridge.requestRefresh()
-                    else if (keyText === "?") root.navigation.helpOpen = true
+                    else if (keyText === "?" && !root.navigation.inputCaptured) root.navigation.helpOpen = true
                 }
 
                 LanarchyUi.Theme { id: theme }
@@ -268,107 +274,14 @@ Item {
                     }
                 }
 
-                // Modal keyboard cheat-sheet overlay toggled by '?'.
-                Rectangle {
-                    visible: root.navigation.helpOpen
+                // Modal keymap sheet toggled by '?' (focus-trapped, Esc or click outside closes).
+                LanarchyUi.KeymapSheet {
+                    id: keymapSheet
                     anchors.fill: parent
-                    color: Commons.Util.alpha(theme.paper, 0.94)
-                    radius: Commons.Style.cornerRadius
-
-                    MouseArea {
-                        anchors.fill: parent
-                        acceptedButtons: Qt.AllButtons
-                        onClicked: root.navigation.helpOpen = false
-                    }
-
-                    Ui.BorderSurface {
-                        width: Math.min(parent.width - Commons.Style.space(32), Commons.Style.space(440))
-                        height: helpCol.implicitHeight + Commons.Style.space(32)
-                        anchors.centerIn: parent
-                        color: theme.paper
-                        borderSpec: Commons.Border.flat(theme.rule, Commons.Style.normalBorderWidth)
-                        radius: Commons.Style.cornerRadius
-
-                        Column {
-                            id: helpCol
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            anchors.margins: Commons.Style.space(16)
-                            spacing: theme.spacingMd
-
-                            Text {
-                                text: root.strings.t("help.title", "Keyboard shortcuts")
-                                textFormat: Text.PlainText
-                                color: theme.ink
-                                font.family: keyCatcher.contentFontFamily
-                                font.pixelSize: theme.fontSubtitle
-                                font.bold: true
-                            }
-
-                            Ui.PanelSeparator {
-                                width: parent.width
-                                foreground: theme.ink
-                            }
-
-                            Repeater {
-                                model: [
-                                    { key: "1 / 2 / 3", desc: root.strings.t("help.views", "Atlas · Hosts & DNS · Sources") },
-                                    { key: "h j k l · Arrows", desc: root.strings.t("help.move", "Move selection") },
-                                    { key: "Enter", desc: root.strings.t("help.activate", "Inspect or toggle details") },
-                                    { key: "/", desc: root.strings.t("help.filter", "Filter hosts, IPs, DNS, routes") },
-                                    { key: "r", desc: root.strings.t("help.refresh", "Refresh observations") },
-                                    { key: "Tab", desc: root.strings.t("help.tab", "Switch Omarchy bar panel") },
-                                    { key: "Esc", desc: root.strings.t("help.escape", "Dismiss help · filter · inspector · panel") }
-                                ]
-
-                                delegate: Item {
-                                    id: shortcutRow
-                                    required property var modelData
-                                    width: helpCol.width
-                                    height: Math.max(keyText.implicitHeight, descText.implicitHeight, Commons.Style.space(22))
-
-                                    Text {
-                                        id: keyText
-                                        anchors.left: parent.left
-                                        anchors.top: parent.top
-                                        width: Math.min(Commons.Style.space(136), Math.round(parent.width * 0.42))
-                                        wrapMode: Text.Wrap
-                                        text: String(shortcutRow.modelData.key)
-                                        textFormat: Text.PlainText
-                                        color: theme.accentText
-                                        font.family: keyCatcher.contentFontFamily
-                                        font.pixelSize: theme.fontBodySmall
-                                        font.bold: true
-                                    }
-
-                                    Text {
-                                        id: descText
-                                        anchors.left: keyText.right
-                                        anchors.leftMargin: theme.spacingMd
-                                        anchors.right: parent.right
-                                        anchors.top: parent.top
-                                        wrapMode: Text.WordWrap
-                                        horizontalAlignment: Text.AlignRight
-                                        text: String(shortcutRow.modelData.desc)
-                                        textFormat: Text.PlainText
-                                        color: theme.secondary
-                                        font.family: keyCatcher.contentFontFamily
-                                        font.pixelSize: theme.fontBodySmall
-                                    }
-                                }
-                            }
-
-                            Text {
-                                topPadding: theme.spacingSm
-                                text: root.strings.t("help.close", "Press Esc or ? to close")
-                                textFormat: Text.PlainText
-                                color: theme.subtle
-                                font.family: keyCatcher.contentFontFamily
-                                font.pixelSize: theme.fontCaption
-                            }
-                        }
-                    }
+                    open: root.navigation.helpOpen
+                    strings: root.strings
+                    fontFamily: keyCatcher.contentFontFamily
+                    onCloseRequested: root.closeHelp()
                 }
 
                 // Native ConfirmDialog modal (defaults to Cancel = index 0).

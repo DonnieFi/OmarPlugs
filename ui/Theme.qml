@@ -28,8 +28,8 @@ QtObject {
     readonly property color accentText: _palette.accentText
     readonly property color accentOnSelected: _palette.accentOnSelected
 
-    // Structural hairlines and quiet subtle fill (non-text chrome).
-    readonly property color rule: Commons.Util.alpha(ink, isLight ? 0.16 : 0.14)
+    // Structural hairlines (>= 1.35:1 across all 24 themes) and quiet subtle fill.
+    readonly property color rule: _palette.hairline
     readonly property color subtleSurface: Commons.Util.alpha(ink, isLight ? 0.04 : 0.05)
 
     // Luminance-adapted fixed semantic palette: healthy recedes to neutral ink;
@@ -65,7 +65,9 @@ QtObject {
         const s = String(status || "").toLowerCase()
         if (s === "reachable" || s === "up" || s === "ok") return root.statusUp
         if (s === "observed" || s === "seen" || s === "seen_recently") return root.statusObserved
-        if (s === "new") return root.statusNew
+        if (s === "new" || s === "new_arrival" || s === "new_device" || s === "arrival" || s === "◇") {
+            return root.statusNew
+        }
         if (s === "degraded" || s === "drift" || s === "caution" || s === "attention"
                 || s === "partial" || s === "stale" || s === "rate_limited") {
             return root.statusCaution

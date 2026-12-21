@@ -5,7 +5,7 @@ import qs.Commons as Commons
 // Shape-first status indicator so color is never the sole channel:
 //   reachable -> solid circle
 //   observed  -> outline circle
-//   new       -> accent diamond
+//   new       -> quiet hollow diamond (◇) for new arrivals
 //   degraded / drift -> warning triangle
 //   down      -> urgent square
 //   muted / unknown  -> subtle ring (>= 3:1 contrast)
@@ -22,17 +22,23 @@ Item {
     Theme { id: theme }
 
     readonly property string normalizedStatus: {
-        const s = String(root.status || "").toLowerCase()
+        const s = String(root.status || "").trim().toLowerCase()
         if (s === "up" || s === "online" || s === "ok") return "reachable"
         if (s === "seen" || s === "seen_recently") return "observed"
+        if (s === "new" || s === "new_arrival" || s === "new_device"
+                || s === "arrival" || s === "diamond" || s === "◇") return "new"
         if (s === "warning" || s === "caution" || s === "partial" || s === "stale" || s === "attention") return "degraded"
         if (s === "offline" || s === "unreachable" || s === "failure") return "down"
-        if (s === "reachable" || s === "observed" || s === "new" || s === "degraded"
+        if (s === "reachable" || s === "observed" || s === "degraded"
                 || s === "drift" || s === "down" || s === "muted") {
             return s
         }
         return "unknown"
     }
+
+    // Semantic shape glyph: '◇' names the quiet new-arrival diamond without
+    // breaking the shape-first rendering or relying on color alone.
+    readonly property string semanticGlyph: root.normalizedStatus === "new" ? "◇" : ""
 
     readonly property color activeColor: {
         if (root.selected) {
@@ -44,6 +50,7 @@ Item {
         if (normalizedStatus === "reachable") return theme.statusUp
         if (normalizedStatus === "observed") return theme.statusObserved
         if (normalizedStatus === "new") return theme.statusNew
+        // theme.statusNew is accentText: >= 4.5:1 against paper on all 24 themes.
         if (normalizedStatus === "degraded" || normalizedStatus === "drift") return theme.statusCaution
         if (normalizedStatus === "down") return theme.statusDown
         return theme.statusUnknownMark

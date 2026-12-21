@@ -19,7 +19,12 @@ Ui.BarWidget {
     readonly property bool acceptsUnderFullscreen: true
 
     readonly property Ui.PluginBarApi barApi: root.bar as Ui.PluginBarApi
-    readonly property color barForeground: root.barApi ? root.barApi.barForeground : Commons.Color.foreground
+    // Always follow the host bar's wallpaper-aware foreground (mirrored as
+    // PluginBarApi.barForeground in transparent mode) so horizontal, vertical,
+    // and transparent bars stay legible without a background pill.
+    readonly property color barForeground: root.barApi && root.barApi.barForeground !== undefined
+        ? root.barApi.barForeground
+        : Commons.Color.foreground
     readonly property string fontFamily: root.barApi && root.barApi.fontFamily
         ? root.barApi.fontFamily
         : theme.fontFamily
@@ -135,8 +140,9 @@ Ui.BarWidget {
         }
     }
 
-    // Honest multi-line tooltip: distinguishes DNS names from total records,
-    // omits DNS lines when no DNS source exists, and never claims "all up".
+    // Honest multi-line tooltip: summarizes healthy, attention, and DNS drift
+    // counts without inventing zeros while waiting/loading, distinguishes DNS
+    // names from total records, and omits drift when no comparison exists.
     readonly property string tooltipText: {
         const lines = [i18nStrings.t("bar.tooltip.title", "Lanarchy")]
         if (collectorBridge.daemonFailed) lines.push(i18nStrings.t("collector.failed", "Collector stopped. Refresh to retry."))
@@ -144,9 +150,17 @@ Ui.BarWidget {
             lines.push(i18nStrings.t("bar.tooltip.waiting", "Observing local network…"))
             return lines.join("\n")
         }
-        const s = snapshotStore.summary
-        lines.push(i18nStrings.tn("bar.tooltip.hosts", s.hostCount, "%1 hosts observed")
-            .arg(Commons.I18n.formatNumber(s.hostCount)))
+        const s = snapshotStore.summary || ({})
+        const hosts = Number(s.hostCount) || 0
+        const healthy = Format.isValidNumber(s.reachableCount)
+            ? Number(s.reachableCount)
+            : (Format.isValidNumber(s.hostsOnline) ? Number(s.hostsOnline) : -1)
+        lines.push(i18nStrings.tn("bar.tooltip.hosts", hosts, "%1 hosts observed")
+            .arg(Commons.I18n.formatNumber(hosts)))
+        if (healthy >= 0) {
+            lines.push(i18nStrings.tn("bar.tooltip.healthy", healthy, "%1 healthy")
+                .arg(Commons.I18n.formatNumber(healthy)))
+        }
         if (s.dnsRecordCount > 0) {
             if (s.dnsDistinctOwners > 0 && s.dnsDistinctOwners !== s.dnsRecordCount) {
                 lines.push(
@@ -171,12 +185,19 @@ Ui.BarWidget {
             }
             if (resBits.length > 0) lines.push(resBits.join(" · "))
         }
-        if (s.dnsDiffCount > 0) {
-            lines.push(i18nStrings.tn("bar.tooltip.differs", s.dnsDiffCount, "%1 DNS differences")
-                .arg(Commons.I18n.formatNumber(s.dnsDiffCount)))
-        } else if (s.attentionCount > 0) {
-            lines.push(i18nStrings.tn("bar.tooltip.incidents", s.attentionCount, "%1 items need attention")
-                .arg(Commons.I18n.formatNumber(s.attentionCount)))
+        const attention = Math.max(
+            Number(s.attentionCount) || 0,
+            Number(s.downCount) || 0,
+            Number(s.resolverDownCount) || 0
+        )
+        if (attention > 0) {
+            lines.push(i18nStrings.tn("bar.tooltip.incidents", attention, "%1 items need attention")
+                .arg(Commons.I18n.formatNumber(attention)))
+        }
+        if (s.hasDnsComparison || Number(s.dnsDiffCount) > 0) {
+            const diffs = Number(s.dnsDiffCount) || 0
+            lines.push(i18nStrings.tn("bar.tooltip.differs", diffs, "%1 DNS differences")
+                .arg(Commons.I18n.formatNumber(diffs)))
         }
         if (snapshotStore.freshnessText !== "") {
             lines.push(snapshotStore.isStale

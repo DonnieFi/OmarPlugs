@@ -155,3 +155,97 @@ function formatMetric(value, metricKind) {
     if (metricKind === "rate") return formatBytesPerSec(value)
     return formatRtt(value)
 }
+
+// Never surface placeholder values, object coercion, or internal entity IDs in
+// human-facing DNS summaries.
+function safeDnsText(value) {
+    if (value === null || value === undefined || typeof value === "object") return ""
+    var s = String(value).trim()
+    if (!s) return ""
+    var lower = s.toLowerCase()
+    if (lower === "undefined" || lower === "null" || lower === "[object object]") return ""
+    if (/(?:^|[\s,;])(?:rec|resolver|diff|host|inc|chg|mac|v2|route|source):/i.test(s)) return ""
+    return s
+}
+
+function formatDnsValueList(value) {
+    var raw = []
+    if (Array.isArray(value)) raw = value
+    else if (typeof value === "string" && value.indexOf(",") !== -1) raw = value.split(",")
+    else if (value !== null && value !== undefined) raw = [value]
+    var out = []
+    for (var i = 0; i < raw.length; i++) {
+        var item = safeDnsText(raw[i])
+        if (item && out.indexOf(item) === -1) out.push(item)
+    }
+    return out.length > 0 ? out.join(", ") : "none"
+}
+
+function formatDnsChangeSummary(change) {
+    if (!change || typeof change !== "object") return ""
+    var hasPrevious = Object.prototype.hasOwnProperty.call(change, "previous")
+        || Object.prototype.hasOwnProperty.call(change, "previousValues")
+    var hasCurrent = Object.prototype.hasOwnProperty.call(change, "current")
+        || Object.prototype.hasOwnProperty.call(change, "currentValues")
+    if (!hasPrevious && !hasCurrent) return formatDnsDiffSummary(change)
+
+    var previous = formatDnsValueList(change.previousValues !== undefined
+        ? change.previousValues : change.previous)
+    var current = formatDnsValueList(change.currentValues !== undefined
+        ? change.currentValues : change.current)
+    var owner = safeDnsText(change.owner) || safeDnsText(change.name)
+    var recordType = safeDnsText(change.recordType) || safeDnsText(change.type)
+    var head = [owner, recordType].filter(function(part) { return part !== "" }).join(" ")
+    var body = previous + " → " + current
+    return head !== "" ? (head + ": " + body) : body
+}
+
+function formatDnsPreviousCurrent(previous, current, owner, recordType) {
+    return formatDnsChangeSummary({
+        owner: owner,
+        recordType: recordType,
+        previous: previous,
+        current: current
+    })
+}
+
+function formatDnsDiffSummary(diff) {
+    if (!diff || typeof diff !== "object") return ""
+    var owner = safeDnsText(diff.owner) || safeDnsText(diff.name)
+    var recordType = safeDnsText(diff.recordType) || safeDnsText(diff.type)
+    var head = [owner, recordType].filter(function(part) { return part !== "" }).join(" ")
+    var parts = []
+    var resolvers = diff.resolvers
+    if (resolvers && typeof resolvers === "object" && !Array.isArray(resolvers)) {
+        var named = []
+        var keys = Object.keys(resolvers)
+        for (var i = 0; i < keys.length; i++) {
+            var entry = resolvers[keys[i]]
+            if (!entry || typeof entry !== "object") continue
+            var label = safeDnsText(entry.name) || safeDnsText(entry.address)
+            if (!label) label = "Resolver " + (named.length + 1)
+            var answers = formatDnsValueList(entry.answers)
+            named.push({ label: label, text: label + ": " + answers })
+        }
+        named.sort(function(a, b) { return a.label.localeCompare(b.label) })
+        for (var j = 0; j < named.length; j++) parts.push(named[j].text)
+    }
+    if (parts.length > 0) {
+        var body = parts.join(" · ")
+        return head !== "" ? (head + ": " + body) : body
+    }
+    var fallback = safeDnsText(diff.summary)
+    if (fallback && !/\bundefined\b|\[object object\]/i.test(fallback)) {
+        return head !== "" ? (head + ": " + fallback) : fallback
+    }
+    return head
+}
+
+function formatDnsDriftSummary(value) {
+    if (!value || typeof value !== "object") return ""
+    var hasChange = Object.prototype.hasOwnProperty.call(value, "previous")
+        || Object.prototype.hasOwnProperty.call(value, "previousValues")
+        || Object.prototype.hasOwnProperty.call(value, "current")
+        || Object.prototype.hasOwnProperty.call(value, "currentValues")
+    return hasChange ? formatDnsChangeSummary(value) : formatDnsDiffSummary(value)
+}

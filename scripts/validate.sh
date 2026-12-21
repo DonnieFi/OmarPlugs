@@ -7,7 +7,7 @@ cd "$REPO_ROOT"
 OMARCHY_SHELL_DIR="${OMARCHY_SHELL_DIR:-/usr/share/omarchy/shell}"
 QMLLINT_BIN="${QMLLINT_BIN:-/usr/lib/qt6/bin/qmllint}"
 
-mapfile -t QML_FILES < <(find . -maxdepth 4 -name '*.qml' ! -path './.git/*' | sort)
+mapfile -t QML_FILES < <(find . -maxdepth 4 -name '*.qml' ! -path './.git/*' ! -path './.refs/*' | sort)
 
 if [[ ${#QML_FILES[@]} -eq 0 ]]; then
     echo "ERROR: no .qml files found in $REPO_ROOT" >&2

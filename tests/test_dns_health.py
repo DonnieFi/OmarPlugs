@@ -705,7 +705,18 @@ class TestComputeDnsDiffs(unittest.TestCase):
             observed_at=ts,
             managed_subnets=["192.168.1.0/24"],
         )
-        snap = build_snapshot_v3([], collected_at=ts, dns_diffs=report.diffs, incidents=report.incidents)
+        resolver_batches = [
+            ObservationBatch(
+                source_id=r.source_id,
+                provider_kind="dns",
+                started_at=ts,
+                finished_at=ts,
+                status="ok",
+                observations=[r],
+            )
+            for r in resolvers
+        ]
+        snap = build_snapshot_v3(resolver_batches, collected_at=ts, dns_diffs=report.diffs, incidents=report.incidents)
         self.assertEqual(validate_snapshot_v3(snap), [])
         self.assertEqual(snap["summary"]["dnsDiffCount"], 2)
         self.assertEqual(snap["summary"]["incidentsCount"], 2)

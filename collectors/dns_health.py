@@ -1047,9 +1047,9 @@ def _normalize_source_statuses(
         st = sanitize_plain_text(raw_status).lower()
         if st == "partial":
             cov = coverage
-            if cov is None and isinstance(metadata, dict):
+            if cov is None and isinstance(metadata, Mapping):
                 cov = metadata.get("dnsRecordCoverage")
-            if isinstance(cov, dict) and cov.get("complete") is True:
+            if isinstance(cov, Mapping) and cov.get("complete") is True:
                 # Partial only because of non-DNS endpoints (e.g. stats); DNS
                 # record coverage is complete and validated, so comparison is safe.
                 return "ok"
@@ -1788,6 +1788,8 @@ def compute_dns_diffs(
     ) -> None:
         did = diff_id or f"diff:{owner}"
         res_map = _resolver_snapshot_map(owner)
+        comparison_mode = "structural" if kind == "structural_drift" else "effective"
+        record_type = "CNAME" if anomaly_kind in ("CNAME_CONFLICT", "DNS_DANGLING_CNAME") else "A"
         diffs.append(
             {
                 "id": did,
@@ -1800,6 +1802,8 @@ def compute_dns_diffs(
                 "sourceId": "dns:diff",
                 "observedAt": ts,
                 "provenance": "derived",
+                "recordType": record_type,
+                "comparisonMode": comparison_mode,
             }
         )
         if severity in ("warn", "error"):

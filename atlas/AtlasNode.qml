@@ -14,11 +14,15 @@ Rectangle {
     required property string status
     signal invoked()
     readonly property bool hovered: hover.hovered
+    readonly property bool isCore: node.band === 1
+    readonly property bool isSlot: node.kind === "external-slot"
+    readonly property bool isTail: node.band === 3
+
     x: node.x
     y: node.y
     width: node.width
     height: node.height
-    radius: node.band === 3 ? height / 2 : Commons.Style.cornerRadius
+    radius: isTail ? height / 2 : Commons.Style.cornerRadius
     activeFocusOnTab: true
     Accessible.role: Accessible.Button
     Accessible.name: node.title + " " + node.detail
@@ -26,13 +30,47 @@ Rectangle {
     Keys.onEnterPressed: invoked()
     Keys.onReturnPressed: invoked()
     Keys.onSpacePressed: invoked()
-    color: selected ? theme.selectedFill : hovered ? theme.hoverFill : dimmed ? "transparent" : theme.subtleSurface
+
+    color: selected ? theme.selectedFill
+        : hovered ? theme.hoverFill
+        : isSlot ? "transparent"
+        : dimmed ? "transparent"
+        : theme.subtleSurface
     border.width: activeFocus ? 2 : 1
-    border.color: activeFocus || selected ? theme.accentOnSelected : dimmed ? "transparent" : theme.rule
+    border.color: activeFocus || selected ? theme.accentOnSelected
+        : isSlot ? Commons.Util.alpha(theme.secondary, 0.45)
+        : dimmed ? Commons.Util.alpha(theme.rule, 0.35)
+        : isCore ? Commons.Util.alpha(theme.ink, 0.28)
+        : theme.rule
+
+    Behavior on opacity {
+        NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+    }
+    opacity: dimmed && !selected && !hovered ? 0.38 : 1.0
+
+    // Quiet tectonic top accent rule on core infrastructure & external nodes.
+    Rectangle {
+        visible: (card.isCore || card.node.kind === "external") && !card.dimmed
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: 1
+        anchors.rightMargin: 1
+        height: 2
+        radius: 1
+        color: card.selected ? card.theme.accentOnSelected
+            : card.status === "down" ? card.theme.statusDown
+            : card.status === "drift" || card.status === "degraded" ? card.theme.statusCaution
+            : card.node.kind === "external" ? card.theme.accentText
+            : Commons.Util.alpha(card.theme.ink, 0.28)
+    }
+
     HoverHandler { id: hover }
     TapHandler { onTapped: card.invoked() }
+
     Kit.StatusMark {
-        visible: card.node.band !== 3
+        id: mark
+        visible: !card.isTail && !card.isSlot
         anchors.left: parent.left
         anchors.leftMargin: 12
         anchors.verticalCenter: parent.verticalCenter
@@ -40,25 +78,53 @@ Rectangle {
         strings: card.strings
         status: card.status
     }
+
     Column {
-        x: 30
+        anchors.left: parent.left
+        anchors.leftMargin: card.isTail ? 18 : card.isSlot ? 16 : 32
+        anchors.right: metricText.visible ? metricText.left : parent.right
+        anchors.rightMargin: 12
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 4
+        spacing: 3
+
         Text {
+            width: parent.width
             textFormat: Text.PlainText
             text: card.node.title
+            elide: Text.ElideRight
             font.family: card.family
-            font.pixelSize: card.theme.fontBody
+            font.pixelSize: card.isCore ? card.theme.fontBody + 1 : card.theme.fontBody
             font.bold: true
-            color: card.dimmed ? card.theme.secondary : card.theme.ink
+            color: card.isSlot ? card.theme.secondary
+                : card.dimmed ? card.theme.secondary
+                : card.theme.ink
         }
+
         Text {
+            width: parent.width
             textFormat: Text.PlainText
             text: card.node.detail
             visible: text.length > 0
+            elide: Text.ElideRight
             font.family: card.family
             font.pixelSize: card.theme.fontCaption
             color: card.selected ? card.theme.secondaryOnSelected : card.theme.secondary
         }
+    }
+
+    Text {
+        id: metricText
+        visible: text.length > 0
+        anchors.right: parent.right
+        anchors.rightMargin: card.isTail ? 18 : 12
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: card.node.metric || ""
+        font.family: card.family
+        font.pixelSize: card.isTail ? card.theme.fontBody : card.theme.fontCaption
+        font.bold: card.isTail || card.isSlot
+        color: card.isSlot ? card.theme.accentText
+            : card.selected ? card.theme.secondaryOnSelected
+            : card.theme.secondary
     }
 }

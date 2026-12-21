@@ -1,10 +1,11 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls
+import QtQuick.Shapes
 import qs.Commons as Commons
 import qs.Ui as Ui
 import "../ui" as LanarchyUi
 import "../model" as LanarchyModel
-import QtQuick.Shapes
 import "../inspector" as Inspector
 import "Layout.js" as Spatial
 import "Routing.js" as Routing
@@ -24,10 +25,42 @@ Item {
     objectName: "spatialAtlas"
     property bool expanded: false
     property string hoveredId: ""
-    property real zoom: 1
+    property bool autoFit: true
+    property real manualZoom: 1.0
+    property real flowPhase: 0
+
+    // Derive rail visibility from navigation state (not root.current/plan) to
+    // avoid binding loops: availableCanvasWidth -> plan -> current -> inspecting.
+    readonly property bool railOpen: navigation.inspectorOpen
+        && navigation.selectedId !== ""
+        && navigation.selectedKind !== "group"
+        && navigation.selectedKind !== "external-slot"
+    readonly property real railWidth: root.split ? Math.max(300, Math.round(root.width * 0.30)) : root.width
+    readonly property real availableCanvasWidth: Math.max(
+        320,
+        root.railOpen && root.split ? root.width - root.railWidth - 28 : root.width
+    )
+    readonly property real availableCanvasHeight: Math.max(
+        180,
+        (root.height - canvas.y) * (root.railOpen && !root.split ? 0.52 : 1)
+    )
+
     onPlanChanged: hoveredId = ""
     onVisibleChanged: if (!visible) hoveredId = ""
     onCurrentChanged: if (rail) rail.contentY = 0
+
+    // Quiet architectural pulse timer — runs ONLY while the panel is open and
+    // visible (zero background CPU when closed, no infinite loops).
+    Timer {
+        id: flowTimer
+        interval: 60
+        repeat: true
+        running: root.visible && root.panelOpen && !root.empty
+        onTriggered: {
+            root.flowPhase = (root.flowPhase + 0.8) % 16
+        }
+    }
+
     readonly property var diffs: store.dnsDiffs.filter(d => d.kind !== "agree")
     ResolverInstrument {
         id: instrument
@@ -42,37 +75,55 @@ Item {
         font.bold: true
         font.pixelSize: theme.fontBody
     }
-    readonly property var plan: Spatial.layout(store, t => metrics.advanceWidth(t), {
-        gateway: strings.t("atlas.gatewayLabel", "Gateway"),
-        edge: strings.t("atlas.edge", "External edge"),
-        proxy: strings.t("atlas.proxy", "Proxy"),
-        tail: strings.t("atlas.tail", "Quiet devices"),
-        personal: strings.t("atlas.personal", "Personal"),
-        other: strings.t("atlas.other", "Other"),
-        verdict: instrument.verdict
-    }, expanded)
+    readonly property var plan: Spatial.layout(
+        store,
+        t => metrics.advanceWidth(t),
+        {
+            gateway: strings.t("atlas.gatewayLabel", "Gateway"),
+            edge: strings.t("atlas.edge", "External edge"),
+            edgeTag: "EDGE",
+            externalTitle: strings.t("atlas.externalEmptyTitle", "External edge · Not connected"),
+            externalDetail: strings.t("atlas.externalEmptyDetail", "Connect Cloudflare cf CLI, Modal, or Tailscale in Sources"),
+            sourcesCta: strings.t("atlas.openSources", "3 Sources →"),
+            proxy: strings.t("atlas.proxy", "Proxy"),
+            tail: strings.t("atlas.tail", "Quiet devices"),
+            personal: strings.t("atlas.personal", "Personal"),
+            other: strings.t("atlas.other", "Other"),
+            verdict: instrument.verdict,
+            showExternalSlot: true
+        },
+        expanded,
+        root.availableCanvasWidth
+    )
     readonly property var lines: Routing.routes(store, plan.nodes)
     readonly property var current: plan.nodes.find(n => n.ids.includes(navigation.selectedId)
         || (n.kind === "resolver" && navigation.selectedKind === "diff")) || null
     readonly property string traceId: hoveredId || (current ? current.id : "")
     readonly property var trace: Routing.trace(lines, traceId)
-    readonly property bool inspecting: navigation.inspectorOpen && current !== null && current.band !== 3
+    readonly property bool inspecting: navigation.inspectorOpen && current !== null && current.band !== 3 && current.kind !== "external-slot"
     readonly property bool split: width >= 800
     readonly property bool empty: !store.loaded || !plan.nodes.length
     readonly property bool shortcuts: visible && panelOpen && !navigation.inputCaptured && !navigation.helpOpen && !empty
-    implicitHeight: empty ? notice.implicitHeight : 480
 
-    // PanelKeyCatcher normally uses Tab to leave the panel. Keep the Atlas
-    // cycle local while it is the active destination.
+    readonly property real fitZoom: {
+        if (!plan.width || !plan.height) return 1.0
+        const zx = (availableCanvasWidth - 16) / plan.width
+        const zy = (availableCanvasHeight - 16) / plan.height
+        return Math.max(0.45, Math.min(1.15, Math.min(zx, zy)))
+    }
+    readonly property real zoom: autoFit ? fitZoom : manualZoom
+
+    implicitHeight: empty ? notice.implicitHeight : Math.max(360, Math.min(460, plan.height + toolsBar.height + 16))
+
     function cycleFocus(delta) {
         const count = controls.count + cards.count
         if (!count) return
         function at(i) {
-            return i < controls.count ? controls.itemAt(i) : cards.itemAt(i-controls.count)
+            return i < controls.count ? controls.itemAt(i) : cards.itemAt(i - controls.count)
         }
         let i = 0
         while (i < count && !at(i).activeFocus) i++
-        const next = i === count ? (delta > 0 ? 0 : count-1) : (i+delta+count)%count
+        const next = i === count ? (delta > 0 ? 0 : count - 1) : (i + delta + count) % count
         at(next).forceActiveFocus(Qt.TabFocusReason)
     }
     Shortcut { enabled: root.shortcuts; sequence: "Tab"; onActivated: root.cycleFocus(1) }
@@ -87,41 +138,53 @@ Item {
     }
 
     function reveal(n) {
-        canvas.contentX = Math.max(0, Math.min(canvas.contentWidth-canvas.width, (n.x+n.width/2)*zoom-canvas.width/2))
-        canvas.contentY = Math.max(0, Math.min(canvas.contentHeight-canvas.height, (n.y+n.height/2)*zoom-canvas.height/2))
+        canvas.contentX = Math.max(0, Math.min(canvas.contentWidth - canvas.width, (n.x + n.width / 2) * zoom - canvas.width / 2))
+        canvas.contentY = Math.max(0, Math.min(canvas.contentHeight - canvas.height, (n.y + n.height / 2) * zoom - canvas.height / 2))
     }
     function choose(n) {
         hoveredId = ""
-        navigation.select(n.id,n.kind,true)
-        rail.contentY = 0
+        if (n.kind === "external-slot") {
+            navigation.setView("sources")
+            return
+        }
+        navigation.select(n.id, n.kind, true)
+        if (rail) rail.contentY = 0
         Qt.callLater(function() { root.reveal(n) })
     }
     function stepSelection(delta) {
-        const nodes = plan.nodes
+        const nodes = plan.nodes.filter(n => n.kind !== "external-slot")
         if (!nodes.length) return
         const i = nodes.indexOf(current)
-        const next = i < 0 ? 0 : Math.max(0,Math.min(nodes.length-1,i+delta))
+        const next = i < 0 ? 0 : Math.max(0, Math.min(nodes.length - 1, i + delta))
         choose(nodes[next])
         for (let j = 0; j < cards.count; j++) {
-            if (cards.itemAt(j).activeFocus) {
-                cards.itemAt(next).forceActiveFocus()
+            const cardItem = cards.itemAt(j) as AtlasNode
+            if (cardItem && cardItem.node === nodes[next]) {
+                cardItem.forceActiveFocus()
                 break
             }
         }
     }
     function activateSelection() {
         if (!current) stepSelection(1)
+        else if (current.kind === "external-slot") navigation.setView("sources")
         else if (current.band === 3) expanded = !expanded
         else navigation.inspectorOpen = !navigation.inspectorOpen
     }
+    function fitToScreen() {
+        autoFit = true
+        canvas.contentX = 0
+        canvas.contentY = 0
+    }
     function magnify(value) {
-        zoom = Math.max(0.01,Math.min(3,value))
+        autoFit = false
+        manualZoom = Math.max(0.35, Math.min(2.5, value))
         if (current) reveal(current)
         else canvas.returnToBounds()
     }
-    Shortcut { enabled: root.shortcuts; sequence: "+"; onActivated: root.magnify(root.zoom*1.2) }
-    Shortcut { enabled: root.shortcuts; sequence: "-"; onActivated: root.magnify(root.zoom/1.2) }
-    Shortcut { enabled: root.shortcuts; sequence: "0"; onActivated: root.magnify(1) }
+    Shortcut { enabled: root.shortcuts; sequence: "+"; onActivated: root.magnify(root.zoom * 1.2) }
+    Shortcut { enabled: root.shortcuts; sequence: "-"; onActivated: root.magnify(root.zoom / 1.2) }
+    Shortcut { enabled: root.shortcuts; sequence: "0"; onActivated: root.fitToScreen() }
     Shortcut {
         enabled: root.shortcuts && root.traceId !== ""
         sequence: "Esc"
@@ -130,75 +193,135 @@ Item {
             root.navigation.select("", "", false)
         }
     }
+
     LanarchyUi.EmptyState {
         id: notice
-        visible: root.empty || root.store.isStale || instrument.paused
+        visible: root.empty
         width: parent.width
-        title: root.empty ? root.strings.t("atlas.emptyTitle", "Listening to your local network")
-            : root.store.isStale ? root.strings.t("atlas.stale", "Last known topology · %1").arg(root.store.freshnessText)
-            : instrument.verdict
-        detail: root.empty ? root.strings.t("atlas.emptyDetail", "Local interfaces, neighbours, and configured sources will appear here automatically once the collector completes its first pass.")
-            : root.strings.t("atlas.resume", "Refresh to check current status.")
+        title: root.strings.t("atlas.emptyTitle", "Listening to your local network")
+        detail: root.strings.t("atlas.emptyDetail", "Local interfaces, neighbours, and configured sources will appear here automatically once the collector completes its first pass.")
         actionLabel: root.strings.t("action.refresh", "Refresh now")
         onActionTriggered: root.bridge.requestRefresh()
     }
-    Row {
-        id: tools
+
+    Item {
+        id: toolsBar
         visible: !root.empty
-        y: notice.visible ? notice.height : 0
-        spacing: theme.spacingSm
-        Repeater {
-            id: controls
-            model: ["−", "+", root.strings.t("atlas.fit", "Fit"), "100%"]
-            delegate: Ui.Button {
-                required property string modelData
-                required property int index
-                text: modelData
-                activeFocusOnTab: true
-                bordered: activeFocus
-                Keys.onReturnPressed: clicked()
-                Keys.onEnterPressed: clicked()
-                Keys.onSpacePressed: clicked()
-                foreground: theme.ink
-                accent: theme.accent
-                fontFamily: root.fontFamily
-                fontSize: theme.fontBodySmall
-                onClicked: root.magnify(index === 0 ? root.zoom/1.2 : index === 1 ? root.zoom*1.2 :
-                    index === 2 ? Math.min(canvas.width/root.plan.width,canvas.height/root.plan.height) : 1)
+        y: notice.visible ? notice.height + 4 : 0
+        width: root.availableCanvasWidth
+        height: tools.implicitHeight + 6
+
+        Row {
+            id: tools
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: theme.spacingSm
+            Repeater {
+                id: controls
+                model: ["−", "+", root.strings.t("atlas.fit", "Fit"), "100%"]
+                delegate: Ui.Button {
+                    required property string modelData
+                    required property int index
+                    text: modelData
+                    activeFocusOnTab: true
+                    bordered: activeFocus || (index === 2 && root.autoFit)
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                    Keys.onSpacePressed: clicked()
+                    foreground: (index === 2 && root.autoFit) || (index === 3 && !root.autoFit && Math.abs(root.manualZoom - 1) < 0.01)
+                        ? theme.accentText : theme.ink
+                    accent: theme.accent
+                    fontFamily: root.fontFamily
+                    fontSize: theme.fontBodySmall
+                    onClicked: {
+                        if (index === 0) root.magnify(root.zoom / 1.2)
+                        else if (index === 1) root.magnify(root.zoom * 1.2)
+                        else if (index === 2) root.fitToScreen()
+                        else root.magnify(1)
+                    }
+                }
             }
         }
+
+        Text {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: Math.round(root.zoom * 100) + "%" + (root.autoFit ? " · " + root.strings.t("atlas.fit", "Fit") : "")
+            font.family: root.fontFamily
+            font.pixelSize: theme.fontCaption
+            color: theme.secondary
+        }
     }
+
     Flickable {
         id: canvas
         visible: !root.empty
-        y: tools.y + tools.height
-        width: root.inspecting && root.split ? root.width-rail.width-16 : root.width
-        height: Math.max(0,(root.height-y)*(root.inspecting && !root.split ? 0.52 : 1))
-        contentWidth: field.width*root.zoom
-        contentHeight: field.height*root.zoom
+        y: toolsBar.y + toolsBar.height + 4
+        width: root.availableCanvasWidth
+        height: root.availableCanvasHeight
+        contentWidth: Math.max(width, field.width * root.zoom)
+        contentHeight: Math.max(height, field.height * root.zoom)
         boundsBehavior: Flickable.StopAtBounds
         clip: true
+
+        ScrollBar.horizontal: ScrollBar {
+            policy: !root.autoFit && canvas.contentWidth > canvas.width + 6 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            contentItem: Rectangle {
+                implicitHeight: 5
+                radius: 2.5
+                color: Commons.Util.alpha(theme.ink, 0.35)
+            }
+        }
+        ScrollBar.vertical: ScrollBar {
+            policy: !root.autoFit && canvas.contentHeight > canvas.height + 6 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            contentItem: Rectangle {
+                implicitWidth: 5
+                radius: 2.5
+                color: Commons.Util.alpha(theme.ink, 0.35)
+            }
+        }
+
         Item {
             id: field
             width: root.plan.width
             height: root.plan.height
+            x: Math.max(0, Math.round((canvas.width - width * root.zoom) / 2))
+            y: Math.max(0, Math.round((canvas.height - height * root.zoom) / 2))
             scale: root.zoom
             transformOrigin: Item.TopLeft
+
             Shape {
                 anchors.fill: parent
+                // Base orthogonal structural hairlines.
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: root.traceId ? theme.rule : Commons.Util.alpha(theme.ink, 0.32)
-                    strokeWidth: 1/root.zoom
+                    strokeColor: root.traceId ? Commons.Util.alpha(theme.rule, 0.45) : Commons.Util.alpha(theme.ink, 0.24)
+                    strokeWidth: 1 / root.zoom
                     PathSvg { path: root.lines.map(l => l.path).join(" ") }
                 }
+                // Quiet architectural flow pulse along healthy routes (single stroke, zero glow).
+                ShapePath {
+                    fillColor: "transparent"
+                    strokeColor: root.traceId ? "transparent" : Commons.Util.alpha(theme.accentText, 0.34)
+                    strokeWidth: 1.5 / root.zoom
+                    strokeStyle: ShapePath.DashLine
+                    dashPattern: [5, 11]
+                    dashOffset: -root.flowPhase
+                    PathSvg { path: root.lines.map(l => l.path).join(" ") }
+                }
+                // Living Architectural Trace highlight along selected/hovered path.
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: theme.accentText
-                    strokeWidth: 2/root.zoom
+                    strokeWidth: 2 / root.zoom
+                    strokeStyle: ShapePath.DashLine
+                    dashPattern: [8, 8]
+                    dashOffset: -root.flowPhase * 1.4
                     PathSvg { path: root.trace.path }
                 }
             }
+
             Repeater {
                 id: cards
                 model: root.plan.nodes
@@ -219,8 +342,11 @@ Item {
                     }
                     onActiveFocusChanged: if (activeFocus) root.reveal(node)
                     onInvoked: {
-                        if (selected) root.activateSelection()
-                        else {
+                        if (node.kind === "external-slot") {
+                            root.navigation.setView("sources")
+                        } else if (selected) {
+                            root.activateSelection()
+                        } else {
                             root.choose(node)
                             if (node.band === 3) root.expanded = !root.expanded
                         }
@@ -229,14 +355,24 @@ Item {
             }
         }
     }
+
     readonly property alias paletteTheme: theme
+
+    Rectangle {
+        visible: root.inspecting && root.split && !root.empty
+        x: root.width - root.railWidth - 14
+        y: 0
+        width: 1
+        height: root.height
+        color: theme.rule
+    }
     Flickable {
         id: rail
         visible: root.inspecting && !root.empty
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        width: root.split ? Math.max(300,root.width*0.31) : root.width
-        height: root.split ? root.height : Math.max(0,root.height-canvas.y-canvas.height-8)
+        width: root.railWidth
+        height: root.split ? root.height : Math.max(0, root.height - canvas.y - canvas.height - 8)
         contentWidth: width
         contentHeight: details.implicitHeight
         clip: true
@@ -274,7 +410,7 @@ Item {
                 font.pixelSize: theme.fontBody
             }
             Repeater {
-                model: root.inspecting && root.current.kind === "resolver" && !instrument.paused ? root.diffs : []
+                model: root.inspecting && root.current && root.current.kind === "resolver" && !instrument.paused ? root.diffs : []
                 delegate: Inspector.DnsDiffCard {
                     required property var modelData
                     width: rail.width

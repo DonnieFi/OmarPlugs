@@ -608,8 +608,16 @@ def _run_probe_locked(*, write_stdout: bool = True, discover: bool = True) -> di
 
         if str(cand.get("type") or "") == "machine":
             # A box you can log into earns a place on the map without being
-            # curated first.
-            status, rtt, ttl = ping_host(row["host"] or str(cand.get("ip") or ""))
+            # curated first. If its DNS/mDNS hostname fails to resolve, fall
+            # back to the known IP address rather than reporting unknown.
+            primary_target = row["host"] or str(cand.get("ip") or "")
+            fallback_ip = str(cand.get("ip") or "")
+            status, rtt, ttl = ping_host(primary_target)
+            if status == "unknown" and fallback_ip and fallback_ip != primary_target:
+                alt_status, alt_rtt, alt_ttl = ping_host(fallback_ip)
+                if alt_status != "unknown":
+                    row["host"] = fallback_ip
+                    status, rtt, ttl = alt_status, alt_rtt, alt_ttl
             row.update(status=status, rtt_ms=rtt)
             if ttl is not None:
                 row["ttl"] = ttl

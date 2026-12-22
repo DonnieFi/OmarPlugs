@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="preview.png" width="900" alt="Lanarchy 1.0 Spatial Atlas: 4-tier cascading LAN hierarchy with External Edge, Core Gateway & Paired DNS, Ubiquiti Network Gear, Hosts, 60fps curved water flow, and architectural drafting backdrop">
+<img src="preview.png" width="900" alt="Lanarchy 1.0 Spatial Atlas: 4-tier cascading LAN hierarchy with external edge, core gateway, paired DNS, network infrastructure, and hosts">
 
 # Lanarchy
 
@@ -10,6 +10,8 @@
 [![Qt](https://img.shields.io/badge/Qt-6.12%2B%20QML-72e0a8?style=flat-square)](https://quickshell.org)
 [![Version](https://img.shields.io/badge/version-1.0.0-7aa2f7?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-a3be8c?style=flat-square)](LICENSE)
+
+The screenshots are recorded Lanarchy views with anonymized host labels, DNS names, and example IP addresses.
 
 Plugin ID: `donnie.homelab-mesh` · Install path: `~/.config/omarchy/plugins/donnie.homelab-mesh/`  
 Repository: [DonnieFi/OmarPlugs](https://github.com/DonnieFi/OmarPlugs) · Architecture: [`docs/architecture.md`](docs/architecture.md) · Changelog: [`CHANGELOG.md`](CHANGELOG.md)
@@ -35,24 +37,24 @@ Press `1`, `2`, `3` to move seamlessly between views — selecting a host or DNS
 ### `1 Atlas` — Living Architectural Topology
 - **Four-tier cascading hierarchy:**
   - `01 EDGE` — Independent external endpoints (Cloudflare Workers/Tunnels via `cf` CLI, Modal apps, Tailscale Funnel)
-  - `02 CORE` — Gateway, **Paired Resolver Instrument** (`suji ── agree · differ ── aka`), and reverse proxy (`Caddy`, `Traefik`, `Nginx Proxy Manager`)
-  - `03 NETWORK` — Dedicated tier for Ubiquiti/switch/AP/mesh infrastructure (`U6 Pro`, `USW`, `redFi`, etc.)
+  - `02 CORE` — Gateway, **Paired Resolver Instrument** (`resolver-a ── agree · differ ── resolver-b`), and reverse proxy (`Caddy`, `Traefik`, `Nginx Proxy Manager`)
+  - `03 NETWORK` — Dedicated tier for Ubiquiti/switch/AP/mesh infrastructure (`U6 Pro`, `USW`, `Lab AP`, etc.)
   - `04 HOSTS` — Named servers, NAS boxes, and workstations, plus an expandable **`Quiet devices`** drawer for IoT, cameras, phones, and randomized-MAC clients
 - **60fps Living Architectural Trace:** Smooth cubic Bézier water streams flow only while the panel is open and visible (zero idle CPU when closed). Hover or click any node to trace its exact connected path (`External → Proxy → Network Gear → Host → DNS`) while unrelated nodes quietly recede.
 - **Native 24-Theme Omarchy Colorization:** Adapts instantaneously to every Omarchy theme (dark, light, and monochrome) directly through `qs.Commons.Color`, with automated WCAG ≥ 4.5:1 contrast guarantees and shape-first status marks (`●` reachable, `○` observed, `◇` new arrival, `▲` drift/caution, `■` down).
 
 ### `2 Hosts & DNS` — Unified Ledger
 <div align="center">
-<img src="docs/screenshots/ledger-1.0.png" width="880" alt="Lanarchy 1.0 Unified Hosts and DNS Ledger with live filters, RTTs, reverse proxy routes, and DNS drift highlights">
+<img src="docs/screenshots/ledger-1.0.png" width="880" alt="Lanarchy 1.0 Unified Hosts and DNS Ledger with filters and anonymized host, IP and DNS information">
 </div>
 
 - Every host, its local DNS names, resolver agreement status, reverse-proxy routes, latency, and source provenance in one keyboard-navigable tabular view.
 - Instant `/` search and live filter chips (`All`, `Attention`, `DNS drift`, `Proxied`, `External`, `Online`, `Offline`).
-- Inline expandable **`HostInspectorCard`** and side-by-side **`DnsDiffCard`** (`suji` vs `aka` answers, wildcard indicator, RCODE, record provenance) with read-only shortcuts (`SSH`, `Copy IP`, `Copy DNS`, `Open HTTPS`, and opt-in `Wake` behind `Ui.ConfirmDialog`).
+- Inline expandable **`HostInspectorCard`** and side-by-side **`DnsDiffCard`** (`resolver-a` vs `resolver-b` answers, wildcard indicator, RCODE, record provenance) with read-only shortcuts (`SSH`, `Copy IP`, `Copy DNS`, `Open HTTPS`, and opt-in `Wake` behind `Ui.ConfirmDialog`).
 
 ### `3 Sources` — Pluggable Read-Only Connectors
 <div align="center">
-<img src="docs/screenshots/sources-1.0.png" width="880" alt="Lanarchy 1.0 Sources view showing Local network, Pi-hole v6, Caddy, and Cloudflare cf CLI connector health">
+<img src="docs/screenshots/sources-1.0.png" width="880" alt="Lanarchy 1.0 Sources view showing local network, local DNS, UniFi observations and external connector status">
 </div>
 
 - Live health, observation count, capabilities, latency, and safe redacted status for every configured connector.
@@ -79,16 +81,18 @@ Lanarchy never embeds credentials in QML, snapshots, or configuration files. Non
 
 ### Example `~/.local/state/lanarchy/sources.json`
 
+The addresses below are documentation placeholders. Replace them and the resolver IDs with your own values before use.
+
 ```json
 {
   "pihole": [
-    { "id": "suji", "name": "suji", "url": "https://192.168.1.7", "resolverIp": "192.168.1.7", "tofu": true },
-    { "id": "aka", "name": "aka", "url": "https://192.168.1.11", "resolverIp": "192.168.1.11", "tofu": true }
+    { "id": "resolver-a", "name": "resolver-a", "url": "https://192.0.2.7", "resolverIp": "192.0.2.7", "tofu": true },
+    { "id": "resolver-b", "name": "resolver-b", "url": "https://192.0.2.11", "resolverIp": "192.0.2.11", "tofu": true }
   ],
   "caddy": [
-    { "endpoint": "ssh://user@192.168.1.92", "proxyHostIp": "192.168.1.92" }
+    { "endpoint": "ssh://user@192.0.2.92", "proxyHostIp": "192.0.2.92" }
   ],
-  "unifi": { "url": "https://192.168.1.1" },
+  "unifi": { "url": "https://192.0.2.1" },
   "cloudflare": { "enabled": true, "includeTunnels": true }
 }
 ```
@@ -98,7 +102,7 @@ Create the private `0700` state directory and owner-only `0600` secret files (ex
 ```bash
 install -d -m 700 ~/.local/state/lanarchy
 install -m 600 /dev/null ~/.local/state/lanarchy/pihole-secrets.json
-printf '%s\n' '{"pihole:suji":{"password":"<app-password>"},"pihole:aka":{"password":"<app-password>"}}' > ~/.local/state/lanarchy/pihole-secrets.json
+printf '%s\n' '{"pihole:resolver-a":{"password":"<app-password>"},"pihole:resolver-b":{"password":"<app-password>"}}' > ~/.local/state/lanarchy/pihole-secrets.json
 ```
 
 For Cloudflare Workers & Tunnels via the `cf` CLI:

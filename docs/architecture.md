@@ -19,7 +19,7 @@ atlas/
   AtlasBackdrop.qml         Omarchy-themed drafting table Canvas (focal pool, crosshair grid, Zen rings, tier guides)
   AtlasNode.qml             Tectonic node card with frosted surface & semantic accent edge
   AtlasLegend.qml           Bottom shape + color + trace legend strip
-  ResolverInstrument.qml    Paired resolver verdict formatter (e.g. "suji ── agree · differ ── aka")
+  ResolverInstrument.qml    Paired resolver verdict formatter (e.g. "resolver-a ── agree · differ ── resolver-b")
   Layout.js                 Deterministic 5-tier layout (Edge, Core, Network Gear, Hosts, Quiet)
   Routing.js                Cubic Bezier water-flow routing, parametric B(t) sampling, Living Trace graph walk
 

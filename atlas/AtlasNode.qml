@@ -16,8 +16,9 @@ Rectangle {
     signal invoked()
     readonly property bool hovered: hover.hovered
     readonly property bool isCore: node.band === 1
+    readonly property bool isGear: node.band === 2
     readonly property bool isSlot: node.kind === "external-slot"
-    readonly property bool isTail: node.band === 3
+    readonly property bool isTail: node.band === 4
     readonly property bool isHealthy: status === "reachable" || status === "up" || status === "ok"
 
     x: node.x
@@ -63,9 +64,9 @@ Rectangle {
     scale: hovered && !isTail ? 1.015 : 1.0
     opacity: dimmed && !selected && !hovered ? 0.32 : 1.0
 
-    // Quiet emerald/semantic tectonic accent edge on healthy, core, and traced nodes.
+    // Quiet emerald/semantic tectonic accent edge on core, network gear, healthy, and traced nodes.
     Rectangle {
-        visible: !card.isTail && !card.isSlot && !card.dimmed && (card.isCore || card.node.kind === "external" || card.isHealthy || card.traced)
+        visible: !card.isTail && !card.isSlot && !card.dimmed && (card.isCore || card.isGear || card.node.kind === "external" || card.isHealthy || card.traced)
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
@@ -76,6 +77,7 @@ Rectangle {
         color: card.selected || card.traced ? card.theme.accentText
             : card.status === "down" ? card.theme.statusDown
             : card.status === "drift" || card.status === "degraded" ? card.theme.statusCaution
+            : card.isGear ? Commons.Util.alpha(card.theme.accentText, 0.56)
             : card.isHealthy ? Commons.Util.alpha(card.theme.statusUp, 0.58)
             : card.node.kind === "external" ? card.theme.accentText
             : Commons.Util.alpha(card.theme.ink, 0.28)

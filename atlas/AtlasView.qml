@@ -99,7 +99,7 @@ Item {
         || (n.kind === "resolver" && navigation.selectedKind === "diff")) || null
     readonly property string traceId: hoveredId || (current ? current.id : "")
     readonly property var trace: Routing.trace(lines, traceId)
-    readonly property bool inspecting: navigation.inspectorOpen && current !== null && current.band !== 3 && current.kind !== "external-slot"
+    readonly property bool inspecting: navigation.inspectorOpen && current !== null && current.band !== 4 && current.kind !== "external-slot"
     readonly property bool split: width >= 800
     readonly property bool empty: !store.loaded || !plan.nodes.length
     readonly property bool shortcuts: visible && panelOpen && !navigation.inputCaptured && !navigation.helpOpen && !empty
@@ -167,7 +167,7 @@ Item {
     function activateSelection() {
         if (!current) stepSelection(1)
         else if (current.kind === "external-slot") navigation.setView("sources")
-        else if (current.band === 3) expanded = !expanded
+        else if (current.band === 4) expanded = !expanded
         else navigation.inspectorOpen = !navigation.inspectorOpen
     }
     function fitToScreen() {
@@ -251,6 +251,23 @@ Item {
             font.pixelSize: theme.fontCaption
             color: theme.secondary
         }
+    }
+
+    AtlasBackdrop {
+        id: backdrop
+        visible: !root.empty
+        x: canvas.x
+        y: canvas.y
+        width: canvas.width
+        height: canvas.height
+        theme: root.paletteTheme
+        tiers: root.plan.tiers || []
+        coreX: root.plan.coreCenter ? root.plan.coreCenter.x : root.plan.width * 0.5
+        coreY: root.plan.coreCenter ? root.plan.coreCenter.y : 100
+        fieldOffsetX: field.x - canvas.contentX
+        fieldOffsetY: field.y - canvas.contentY
+        zoom: field.scale
+        fontFamily: root.fontFamily
     }
 
     Flickable {
@@ -399,7 +416,7 @@ Item {
                     onInvoked: {
                         if (node.kind === "external-slot") {
                             root.navigation.setView("sources")
-                        } else if (node.band === 3) {
+                        } else if (node.band === 4) {
                             root.expanded = !root.expanded
                         } else if (selected) {
                             root.activateSelection()

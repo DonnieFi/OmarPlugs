@@ -24,8 +24,15 @@ const proxy = s.routes[0].proxyHostId
 s.externalEndpoints = [{id:"edge",hostname:"site.example",originHostId:proxy}]
 const plan = layout(s)
 assert.deepEqual(plan, layout(s))
-assert.deepEqual([...new Set(plan.nodes.map(n=>n.band))],[0,1,2,3])
+assert.deepEqual([...new Set(plan.nodes.map(n=>n.band))],[0,1,3,4])
 assert.deepEqual(plan.nodes.filter(n=>!n.band).map(n=>n.id),["edge"])
+// Verify dedicated Network Gear tier (band 2) separates APs/switches from Hosts (band 3)
+const withGear = JSON.parse(JSON.stringify(s))
+withGear.hosts.push({id:"host:u6pro",displayName:"U6 Pro",role:"infra",vendor:"Ubiquiti",primaryIp:"192.168.1.44",status:"reachable"})
+const gearPlan = layout(withGear)
+assert.deepEqual([...new Set(gearPlan.nodes.map(n=>n.band))],[0,1,2,3,4])
+assert.deepEqual(gearPlan.nodes.filter(n=>n.band===2).map(n=>n.id),["host:u6pro"])
+assert(gearPlan.tiers.some(t=>t.band===2 && t.label==="NETWORK"))
 for (const a of plan.nodes) for (const b of plan.nodes)
     if (a !== b) assert(a.x+a.width <= b.x || b.x+b.width <= a.x ||
                         a.y+a.height <= b.y || b.y+b.height <= a.y)

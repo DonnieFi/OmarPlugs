@@ -87,7 +87,7 @@ function routes(s, nodes) {
     const extSlot = nodes.find(n => n.kind === "external-slot")
     if (extSlot && gateway) link(extSlot.id, gateway.id, "slot")
     if (gateway) for (const n of nodes)
-        if (n.band === 1 || n.band === 2) link(gateway.id, n.id, "lan")
+        if (n.band === 1 || n.band === 2 || n.band === 3) link(gateway.id, n.id, n.band === 2 ? "infra" : "lan")
     for (const e of s.externalEndpoints || []) {
         link(e.id, e.originHostId, "service")
         for (const u of e.upstreams || []) link(e.id, u.backendHostId, "service")
@@ -118,7 +118,7 @@ function trace(lines, id) {
     const branch = Object.assign({}, active)
     for (const l of lines) {
         if ((l.kind === "dns" && (branch[l.a] || id === l.b)) ||
-            ((l.kind === "lan" || l.kind === "slot") && (id === l.a || id === l.b))) {
+            ((l.kind === "lan" || l.kind === "infra" || l.kind === "slot") && (id === l.a || id === l.b))) {
             active[l.a] = active[l.b] = true
             activeLines[l.idx] = true
             paths.push(l.path)

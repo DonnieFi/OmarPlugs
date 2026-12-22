@@ -131,9 +131,30 @@ function ensureContrast(candidateValue, backgroundValue, targetValue, minRatio) 
     return best
 }
 
-// Compute the full WCAG-guaranteed token set from a theme's paper, ink, accent,
-// and selected-fill colors.
-function buildPalette(paperValue, inkValue, accentValue, selectedFillValue) {
+function rgbChroma(colorValue) {
+    const c = parseColor(colorValue)
+    return Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b)
+}
+
+function rgbDistance(aValue, bValue) {
+    const a = parseColor(aValue)
+    const b = parseColor(bValue)
+    const dr = a.r - b.r
+    const dg = a.g - b.g
+    const db = a.b - b.b
+    return Math.sqrt(dr * dr + dg * dg + db * db)
+}
+
+function isCoolGreenAccent(colorValue) {
+    const c = parseColor(colorValue)
+    return c.g >= c.r && (c.g - c.r) >= 0.08 && rgbChroma(c) >= 0.14
+}
+
+// Compute the full WCAG-guaranteed token set from Omarchy's live theme tokens
+// (paper, ink, accent, selected-fill, plus optional theme warning/urgent/muted).
+// Adopts the active Omarchy theme's own hues whenever they carry distinct
+// chroma, while guaranteeing >= 4.5:1 text/mark contrast across all 24 themes.
+function buildPalette(paperValue, inkValue, accentValue, selectedFillValue, warningValue, urgentValue, mutedValue) {
     const paper = parseColor(paperValue)
     const ink = parseColor(inkValue)
     const accent = parseColor(accentValue)
@@ -144,14 +165,43 @@ function buildPalette(paperValue, inkValue, accentValue, selectedFillValue) {
         : compositeOver(withAlpha(ink, 0.18), paper)
 
     const secondaryStart = compositeOver(withAlpha(ink, isLight ? 0.76 : 0.78), paper)
-    const subtleStart = compositeOver(withAlpha(ink, isLight ? 0.62 : 0.64), paper)
+    let subtleStart = compositeOver(withAlpha(ink, isLight ? 0.62 : 0.64), paper)
+    if (mutedValue) {
+        const muted = compositeOver(mutedValue, paper)
+        if (rgbDistance(muted, paper) >= 0.18) {
+            subtleStart = mixRgb(subtleStart, muted, 0.45)
+        }
+    }
     // Structural hairlines stay quiet but never disappear on low-contrast
     // light themes (White, Lupine, Rosé Pine, Catppuccin Latte).
     const hairlineStart = compositeOver(withAlpha(ink, isLight ? 0.16 : 0.14), paper)
 
-    const upBase = isLight ? "#15803d" : "#72e0a8"
-    const cautionBase = isLight ? "#9a6700" : "#d29922"
-    const downBase = isLight ? "#c62828" : "#f05252"
+    // Harmonize healthy green with the active Omarchy theme's accent so the
+    // water-flow streams and status dots feel native to Tokyo Night, Everforest,
+    // Gruvbox, Catppuccin, Nord, Osaka Jade, etc., while staying clearly healthy.
+    const upFallback = isLight ? "#15803d" : "#72e0a8"
+    let upBase = upFallback
+    if (rgbChroma(accent) >= 0.14) {
+        const pull = isCoolGreenAccent(accent) ? 0.55 : 0.24
+        upBase = toHex(mixRgb(upFallback, accent, pull))
+    }
+
+    const cautionFallback = isLight ? "#9a6700" : "#d29922"
+    let cautionBase = cautionFallback
+    if (warningValue && rgbChroma(warningValue) >= 0.16) {
+        cautionBase = toHex(mixRgb(warningValue, cautionFallback, 0.20))
+    }
+
+    const downFallback = isLight ? "#c62828" : "#f05252"
+    let downBase = downFallback
+    if (urgentValue && rgbChroma(urgentValue) >= 0.16) {
+        downBase = toHex(mixRgb(urgentValue, downFallback, 0.15))
+    }
+    // Guard extreme monochrome/single-hue themes where warning == urgent.
+    if (rgbDistance(cautionBase, downBase) < 0.16) {
+        cautionBase = cautionFallback
+        downBase = downFallback
+    }
 
     return {
         isLight: isLight,
@@ -177,10 +227,10 @@ function buildPalette(paperValue, inkValue, accentValue, selectedFillValue) {
 // when a theme token changes, including the alpha of the selected fill.
 var cachedKey = ""
 var cachedPalette = null
-function themePalette(paper, ink, accent, fill) {
-    const key = [paper, ink, accent, fill].join("|")
+function themePalette(paper, ink, accent, fill, warning, urgent, muted) {
+    const key = [paper, ink, accent, fill, warning || "", urgent || "", muted || ""].join("|")
     if (key !== cachedKey) {
-        cachedPalette = buildPalette(paper, ink, accent, fill)
+        cachedPalette = buildPalette(paper, ink, accent, fill, warning, urgent, muted)
         cachedKey = key
     }
     return cachedPalette

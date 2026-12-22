@@ -55,6 +55,8 @@ QtObject {
     property color foreground: "#ffffff"
     property color accent: "#777777"
     property color urgent: "#ff0000"
+    property color warning: "#c4a35a"
+    property color muted: "#707880"
     property color background: "#202020"
     property QtObject popups: QtObject {
         property color text: "#ffffff"

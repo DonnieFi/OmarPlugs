@@ -11,10 +11,15 @@ QtObject {
     readonly property color paper: Commons.Color.popups.background // qmllint disable missing-property
     readonly property color ink: Commons.Color.popups.text // qmllint disable missing-property
     readonly property color accent: Commons.Color.accent
+    readonly property color themeWarning: Commons.Color.warning
+    readonly property color themeUrgent: Commons.Color.urgent
+    readonly property color themeMuted: Commons.Color.muted
     readonly property color selectedFill: Commons.Style.selectedFillFor(ink, accent, Commons.Color.urgent)
     readonly property color hoverFill: Commons.Style.hoverFillFor(ink, accent, Commons.Color.urgent)
 
-    readonly property var _palette: Contrast.themePalette(paper, ink, accent, selectedFill)
+    readonly property var _palette: Contrast.themePalette(
+        paper, ink, accent, selectedFill, themeWarning, themeUrgent, themeMuted
+    )
 
     readonly property real paperLuminance: Number(_palette.paperLuminance)
     readonly property bool isLight: Boolean(_palette.isLight)

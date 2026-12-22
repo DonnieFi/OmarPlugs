@@ -35,7 +35,6 @@ from collectors.providers import ProviderRegistry
 from collectors.technitium import TechnitiumConfig, TechnitiumDnsProvider
 from collectors.traefik import TraefikProxyProvider
 from collectors.unifi_v1 import create_unifi_v1_providers
-from inventory_lib import load_inventory
 
 DEFAULT_SOURCES_FILENAME = "sources.json"
 
@@ -92,7 +91,10 @@ def _detect_legacy_unifi_config() -> tuple[dict[str, Any] | None, Path | None]:
     if not secrets.exists() or secrets.is_symlink():
         return None, None
     try:
-        inv = load_inventory(plugin_paths.inventory_path())
+        inv_path = plugin_paths.inventory_path()
+        if inv_path.is_symlink() or not inv_path.exists():
+            return None, None
+        inv = json.loads(inv_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         inv = {}
     settings = inv.get("settings") if isinstance(inv, dict) else None

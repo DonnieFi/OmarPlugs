@@ -42,7 +42,8 @@ Item {
     )
     readonly property real availableCanvasHeight: Math.max(
         180,
-        (root.height - canvas.y) * (root.railOpen && !root.split ? 0.52 : 1)
+        (root.height - canvas.y - (legendStrip.visible ? legendStrip.implicitHeight + 6 : 0))
+            * (root.railOpen && !root.split ? 0.52 : 1)
     )
 
     onPlanChanged: hoveredId = ""
@@ -324,10 +325,10 @@ Item {
                     dashPattern: [4, 6]
                     PathSvg { path: root.lines.filter(l => l.kind === "slot").map(l => l.path).join(" ") }
                 }
-                // Living Architectural Trace: luminous emerald-mint solid river along active branch.
+                // Living Architectural Trace: active Omarchy theme accent river along focused branch.
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: theme.statusUp
+                    strokeColor: theme.accentText
                     strokeWidth: 2.4 / root.zoom
                     capStyle: ShapePath.RoundCap
                     joinStyle: ShapePath.RoundJoin
@@ -409,6 +410,17 @@ Item {
                 }
             }
         }
+    }
+
+    AtlasLegend {
+        id: legendStrip
+        visible: !root.empty
+        anchors.left: parent.left
+        anchors.bottom: parent.bottom
+        width: root.availableCanvasWidth
+        theme: root.paletteTheme
+        strings: root.strings
+        fontFamily: root.fontFamily
     }
 
     readonly property alias paletteTheme: theme

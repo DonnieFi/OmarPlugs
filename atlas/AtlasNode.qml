@@ -35,16 +35,16 @@ Rectangle {
 
     color: selected ? theme.selectedFill
         : hovered ? theme.hoverFill
-        : traced ? Commons.Util.alpha(theme.statusUp, 0.08)
+        : traced ? Commons.Util.alpha(theme.accentText, 0.11)
         : isSlot ? "transparent"
         : dimmed ? "transparent"
         : theme.subtleSurface
     border.width: activeFocus ? 2 : (selected || hovered || traced ? 1.5 : 1)
-    border.color: activeFocus || selected ? theme.statusUp
-        : hovered || traced ? Commons.Util.alpha(theme.statusUp, 0.72)
+    border.color: activeFocus || selected ? theme.accentOnSelected
+        : hovered || traced ? Commons.Util.alpha(theme.accentText, 0.80)
         : isSlot ? Commons.Util.alpha(theme.secondary, 0.45)
         : dimmed ? Commons.Util.alpha(theme.rule, 0.35)
-        : isHealthy ? Commons.Util.alpha(theme.statusUp, 0.36)
+        : isHealthy ? Commons.Util.alpha(theme.statusUp, 0.38)
         : isCore ? Commons.Util.alpha(theme.ink, 0.28)
         : theme.rule
 
@@ -73,7 +73,7 @@ Rectangle {
         anchors.rightMargin: 3
         height: 2
         radius: 1
-        color: card.selected || card.traced ? card.theme.statusUp
+        color: card.selected || card.traced ? card.theme.accentText
             : card.status === "down" ? card.theme.statusDown
             : card.status === "drift" || card.status === "degraded" ? card.theme.statusCaution
             : card.isHealthy ? Commons.Util.alpha(card.theme.statusUp, 0.58)

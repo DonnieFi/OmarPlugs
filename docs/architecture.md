@@ -1,232 +1,127 @@
-# Lanarchy architecture
+# Lanarchy 1.0 Architecture
 
-Product name **Lanarchy**. Plugin id: `donnie.homelab-mesh`.
+Lanarchy (`donnie.homelab-mesh`) is a read-only Omarchy 4.6.1 / Qt 6.12 bar widget and spatial LAN atlas built around two hard architectural walls:
 
-This document defines the sidecar formats the panel, probe, and daemon share. The bar **glance probe JSON stays unchanged** (`as_of`, `machines`, `lan`, `proxies`).
+1. **Zero UI side-effects:** The QML shell never probes the network directly, never parses `colors.toml`, never stores credentials, and never mutates router/DNS/proxy state.
+2. **Pure Python 3 stdlib collector daemon:** Every collector runs strictly out-of-process, emits a validated **Snapshot v3** JSON document atomically to `$XDG_STATE_HOME/lanarchy/snapshot-v3.json`, and isolates every provider fault and timeout.
 
-## Config paths
+---
 
-**Plugin install** (code + shipped defaults):
+## Directory Structure
 
-`~/.config/omarchy/plugins/<manifest.id>/` (e.g. `donnie.homelab-mesh`)
+```text
+LanarchyWidget.qml          Ui.BarWidget root, ShellIpc, daemon supervision, bar readout
+LanarchyPanel.qml           Lazy Ui.KeyboardPanel host, header strips, view stack, confirm/keymap modals
+LanarchyIcon.qml            Vector castle mark
 
-| File | Purpose |
-|------|---------|
-| `inventory.default.json` | Localhost starter shipped in git. Copied once; never written at runtime |
-| `Panel.qml`, collectors, … | Plugin code |
+atlas/
+  AtlasView.qml             Spatial Atlas canvas, zoom/Fit, 60fps FrameAnimation water flow, Inspector Rail
+  AtlasBackdrop.qml         Omarchy-themed drafting table Canvas (focal pool, crosshair grid, Zen rings, tier guides)
+  AtlasNode.qml             Tectonic node card with frosted surface & semantic accent edge
+  AtlasLegend.qml           Bottom shape + color + trace legend strip
+  ResolverInstrument.qml    Paired resolver verdict formatter (e.g. "suji ── agree · differ ── aka")
+  Layout.js                 Deterministic 5-tier layout (Edge, Core, Network Gear, Hosts, Quiet)
+  Routing.js                Cubic Bezier water-flow routing, parametric B(t) sampling, Living Trace graph walk
 
-**Runtime state** (`plugin_paths.state_dir()`):
+ledger/
+  LedgerView.qml            Unified Hosts, DNS & Proxy tabular ledger + collapsed IoT drawer
+  LedgerFilters.qml         Live filter chips & search integration
+  LedgerRow.qml             Fixed-column keyboard-navigable host row
+  ExternalEndpointsSection.qml  Isolated read-only external edge endpoints section
 
-`~/.local/state/lanarchy/` (or `$XDG_STATE_HOME/lanarchy`)
+inspector/
+  HostInspectorCard.qml     Canonical host identity, IPs, DNS records, proxy routes, sparkline, actions + ConfirmDialog Wake
+  DnsDiffCard.qml           Side-by-side paired resolver comparison card
+  ResolverInspectorCard.qml Dedicated DNS Resolvers inspector with setup & copy actions
+  DetailLine.qml            Compact key/value line helper
+  Details.js                Pure label/WoL/route formatting helpers
 
-| File | Purpose |
-|------|---------|
-| `inventory.json` | v2 node list (source of truth for probes + UI). Untracked; seeded from `inventory.default.json` |
-| `history.json` | Ring buffer of RTT samples and status events |
-| `notify-state.json` | Ephemeral fail-streak counters (rebuilt from history on miss) |
-| `snapshot.json` | Last glance JSON the panel reads |
-| `seen-devices.json` | New-device arrival baseline |
-| `unifi-secrets.json` | Optional UniFi API key or user/pass. Never committed; never copied into inventory |
-| `unifi-tls.json` | SHA-256 pins for the controller certificate (TOFU or explicit). Mode `0600` |
-| `unifi-ca.pem` | Optional user-installed UniFi CA / controller PEM |
+sources/
+  SourcesView.qml           Connector health list, onboarding visibility, setup sheet overlay
+  SourceRow.qml             Expandable connector row with safe redacted error codes
+  OnboardingCard.qml        Quiet first-minute zero-config card
+  SetupGuideSheet.qml       Copy-paste sources.json & 0600 secret-file reference (never recommends wrangler)
+  SourcesModel.js           Pure connector normalization & safe error redaction
 
-State must not live in the plugin tree: the shell watches that directory and hot-reloads on every write. Pre-0.4 sidecars still under the plugin dir are migrated out once by `migrate_state_out_of_plugin_dir()`.
+ui/
+  Theme.qml                 Live adapter over qs.Commons.Color + qs.Commons.Style
+  Contrast.js               WCAG 2.1 contrast solver (>= 4.5:1 text/marks across all 24 Omarchy themes)
+  StatusMark.qml            Shape-first semantic indicators (● ○ ◇ ▲ ■)
+  AppNavigation.qml         Top wordmark, 1/2/3 destination tabs, refresh control
+  SummaryStrip.qml          Host/record/route/attention counts & freshness readout
+  ResolverStrip.qml         Interactive per-resolver header chips & comparison verdict
+  HistoryChart.qml          24h latency sparkline renderer
+  KeymapSheet.qml           Focus-trapped '?' modal shortcut guide
+  EmptyState.qml            Calm waiting/empty/stale state card
+  LanarchyReadout.qml       Bar icon & readout text modes (hosts/attention/dns/minimal)
+  LanarchyMenu.qml          Bar context menu
 
-## Inventory v2 extension
+model/
+  SnapshotStore.qml         Atomic snapshot-v3.json reader + O(1) lookup indices
+  CollectorBridge.qml       Gated refresh, daemon lifecycle supervision, clipboard/SSH/HTTPS helpers
+  NavigationState.qml       Shared cross-view selection (selectedHostId, selectedDiffId, activeView)
+  Normalize.js              Snapshot v3 (and legacy v2 fallback) normalizer
+  Search.js                 Unified host/IP/DNS/route search and filter classifier
+  Format.js                 Tabular RTT, age, and DNS previous -> current drift formatters
 
-Root shape stays `{ "schemaVersion": 2, "nodes": [...] }`.
-
-Optional **root** fields (v2.1, ignored by readers that only know v2):
-
-```json
-{
-  "schemaVersion": 2,
-  "settings": {
-    "failStreakThreshold": 3,
-    "unifi": {
-      "url": "https://192.168.1.1",
-      "site": "default",
-      "ca": "",
-      "fingerprint": ""
-    },
-    "speedtestUrl": "https://files.lan/"
-  },
-  "edges": [
-    { "from": "deba", "to": "git.lan", "kind": "hub" }
-  ],
-  "nodes": []
-}
+collectors/
+  providers.py              Canonical BaseProvider, DnsProvider, ProxyProvider, NetworkProvider, ExternalProvider & Observation dataclasses
+  identity.py               Multi-source host identity reconciliation (MAC/IP/mDNS/vendor/randomized-MAC isolation)
+  local_net.py              Zero-config passive LocalNetworkProvider & LocalDnsProvider
+  pihole_v6.py              Pi-hole v6 read-only API provider (SID lifecycle, fail-closed TLS/TOFU)
+  adguard.py                AdGuard Home read-only DNS/DHCP provider
+  technitium.py             Technitium DNS read-only zone/DHCP provider
+  dns_health.py             Pure-Python RFC 1035 wire prober & effective-resolution cross-resolver diff engine
+  caddy.py                  Caddy admin JSON / unix socket / BatchMode SSH route parser
+  traefik.py                Traefik router/service parser (boolean & negation-aware)
+  npm.py                    Nginx Proxy Manager & StaticProxyProvider parsers
+  unifi_v1.py               UniFi Integration API v1 (strictly GET-only, pinned TLS, pagination tracking)
+  external.py               Cloudflare (cf CLI / v4 API), Modal (0600 ~/.modal.toml), Tailscale overlay providers
+  incidents.py              Hysteresis incident engine with confirmed recovery & outage suppression
+  history_v3.py             Cadence-aware 24h latency/availability ring buffer
+  config.py                 Non-secret sources.json loader + safe auto-detection
+  snapshot.py               Snapshot v3 graph builder, invariant validator, and atomic writer
 ```
 
-Per-node optional fields:
+---
 
-| Field | Type | Default | Notes |
-|-------|------|---------|-------|
-| `notify` | boolean | `true` | When `false`, no fail-streak alerts for this id |
-| `group` | string | derived from id/dns stem | Collapse host+proxy twins (`bernie`, `ha`) into one service |
-| `hidden` | boolean | `false` | Drop from leftover LAN even when the LAN toggle is on |
-| `mapBand` | string | derived from `type` | Override band key for letterbox layout (`machine`, `host`, `proxy`, `router`) |
-| `mapOrder` | integer | list order | Stable sort within band |
-| `mapHidden` | boolean | `false` | Hide from the main map (still probed; List → **LAN** → **Show**) |
-| `zone` | string | internal | Set `external` to place the service on the map's right-hand WAN rail |
-| `httpReachable` | boolean | `false` | HTTP proxy: any response code (incl. 401/404) counts as up — for workers without a public health path |
+## Data Flow
 
-Normalization rules:
-
-- Missing `notify` → treat as `true`.
-- Unknown keys on nodes are preserved through load/save when present in file (forward-compatible).
-- `edges[]` is **curated**, not auto N². Empty or missing → derive default hub edges (see below).
-- `inventory_cli write`: if the payload omits `settings` / `edges`, existing on-disk values are kept. Send `"settings": {}` (or a partial object) to clear or replace. Empty settings are not written back to disk.
-- `settings.mapAnimate`: when `false`, map edges are static Visio elbows; default `true` pulses a dash along those routes.
-
-## Edge graph (v1)
-
-**Purpose:** Letterbox map draws lines between ids. Pulse period uses **RTT at endpoints**, not throughput (link rates when present).
-
-Default derivation when `edges` is absent:
-
-1. Pick **hub** = first `type: proxy` with `check: http` and label containing `caddy`, else first proxy, else first machine id. (Panel map always prefers the Caddy **service group** as the L7 reverse-proxy hub.)
-2. For each `machine`, add `{ from: machine.id, to: hub, kind: "hub" }`.
-3. For each `host`, add `{ from: hub, to: host.id, kind: "lan" }` (cap at 24 hosts in UI; rest in LAN super-node clip).
-4. Optional `edges` in inventory **replace** defaults when non-empty.
-
-Map roles (no extra `dns` designation — DNS is a LAN metric, not a hop):
-
-| Affordance | How |
-|------------|-----|
-| Reverse proxy hub | Caddy group (`key: caddy`) — service edges terminate here |
-| Router | machine with `role: router` / `mapBand: router` (or id/label redUltra) — WAN bar + rates |
-| External | node/group `zone: external` |
-
-Edge record:
-
-```json
-{ "from": "kiritsuke", "to": "caddy-health", "kind": "hub" }
+```text
+  sources.json (non-secret)  +  0600 *-secrets.json / CLI auth
+                     │
+                     ▼
+        daemon.py (gated by gate_lib.py)
+                     │
+                     ▼
+      collectors.config.build_configured_registry()
+       ├── LocalNetworkProvider + LocalDnsProvider
+       ├── DnsProvider[]      (Pi-hole v6 / AdGuard / Technitium)
+       ├── ProxyProvider[]    (Caddy / Traefik / NPM / Static)
+       ├── NetworkProvider[]  (UniFi Integration v1 — GET-only)
+       └── ExternalProvider[] (Cloudflare cf CLI / Modal / Tailscale)
+                     │
+                     ▼
+     collectors.identity + collectors.dns_health + collectors.snapshot
+       • Canonical host reconciliation & randomized-MAC isolation
+       • Effective DNS resolution & cross-resolver drift detection
+       • Strict graph validation (validate_snapshot_v3)
+                     │
+                     ▼  (atomic write, mode 0600 in 0700 state dir)
+      $XDG_STATE_HOME/lanarchy/snapshot-v3.json
+                     │
+                     ▼  (FileView watch)
+     model/SnapshotStore.qml ──▶ 1 Atlas / 2 Hosts & DNS / 3 Sources
 ```
 
-`kind` is cosmetic for stroke style only in v1.
+---
 
-## History ring (`history.json`)
+## Security & Performance Invariants
 
-Single JSON file, append-friendly structure, rewritten atomically (`.tmp` + rename) like inventory.
-
-```json
-{
-  "schemaVersion": 1,
-  "retentionHours": 24,
-  "probeIntervalSec": 15,
-  "series": {
-    "deba": {
-      "samples": [
-        { "ts": "2026-09-16T19:00:00-03:00", "status": "up", "rtt_ms": 1.2 }
-      ]
-    }
-  },
-  "events": [
-    {
-      "ts": "2026-09-16T18:55:00-03:00",
-      "id": "deba",
-      "from": "up",
-      "to": "down"
-    }
-  ]
-}
-```
-
-**Retention:** Target ~24h wall clock at the configured probe interval.
-
-- Cap **samples per node** at `max(96, retentionHours * 3600 / probeIntervalSec)` (96 ≈ 24h @ 15s).
-- On save, drop oldest samples and events older than `retentionHours`.
-- Optional future compaction: merge samples older than 6h into 5-minute buckets (not required for v1 proof).
-
-**Writers:** `probe.py` (or a small `history_cli.py append` invoked from probe after each run) appends one sample per probed machine/host with RTT; proxies append status-only samples (`rtt_ms` omitted).
-
-**Readers:** QML via `python3 history_cli.py sparkline --id deba --n 32` → JSON array of numbers for sparkline; map/detail strip uses last sample status + RTT.
-
-## Notify
-
-**Policy:**
-
-- Fail-streak threshold **N** = `settings.failStreakThreshold` or **3**.
-- Consecutive probe results with `status === "down"` for a node id increment streak in `notify-state.json`.
-- When streak reaches N and `notify !== false` on that node, emit **one** notification via `omarchy-notification-send`, then set `alerted: true` on that node entry until status returns to `up`.
-- Recovery to `up` clears streak and `alerted`.
-
-`notify-state.json`:
-
-```json
-{
-  "schemaVersion": 1,
-  "nodes": {
-    "deba": { "downStreak": 2, "alerted": false, "lastStatus": "down" }
-  }
-}
-```
-
-Inventory `notify: false` skips increment and send for that id.
-
-## Glance vs sidecars
-
-| Surface | Contract |
-|---------|----------|
-| `probe.py` stdout | Three-band glance plus optional `groups`, `quiet_lan`, `quiet_proxies`, `lan_meta`, `unifi` |
-| Inventory | Nodes + optional edges/settings/notify/group/hidden |
-| History | RTT + transitions |
-| Notify state | Streaks only |
-
-Panel merges glance rows with inventory `notify` for toggles in map and Setup.
-
-## Collector daemon
-
-`daemon.py` is the single writer. `fcntl` flock on `state_dir()/.daemon.lock`; loop every 15s calls `run_probe(write_stdout=False)` and atomically replaces `state_dir()/snapshot.json`.
-
-The panel **starts** the daemon on open (idempotent via flock) and **only reads** that snapshot (`FileView` + 2s reload). It does not spawn `probe.py` on a timer. `probe.py` remains the one-shot / `wol` / `speedtest` CLI.
-
-### Probe gate (`gate_lib.py`)
-
-The loop ticks every 2s but only probes when the gate allows it, so opening the
-panel takes effect at once instead of waiting out a long backoff:
-
-| Condition | Probe | Discover |
-|-----------|-------|----------|
-| Panel open, on the home network | `probeIntervalSec` | yes |
-| Away from the home gateway | yes, panel open only | **never** |
-| Home gateway unknown or unreadable | yes | **never** (fails closed) |
-| On battery, panel closed | `batteryIntervalSec` (300s) | no |
-| Mains, panel closed | `closedIntervalSec` if set, else `probeIntervalSec` | no |
-
-**Probe and discover are separate decisions.** Probing touches only the addresses
-already in the inventory. Discovery sweeps the attached subnet: mDNS, ARP, a TCP
-connect to 22 and 3389 on every neighbour, and an SSH attempt on whatever
-answers. That is the feature at home and is port-scanning strangers anywhere
-else, so it **fails closed**: no known home network means no sweep.
-
-`homeGatewayMac` is adopted on first run (trust on first use), because a gate
-that requires the user to look up a MAC before discovery works is a gate nobody
-switches on. Every later network is measured against it.
-
-Gateway MAC is cached 30s and battery state 10s so the 2s tick stays cheap.
-Unknown gateway (no default route yet) never pauses probing.
-
-### Seeding user state
-
-`inventory.json` is user state and stays untracked. The repo ships
-`inventory.default.json`; `plugin_paths.ensure_user_inventory()` copies it on
-first run only, and never over an existing file. This keeps `omarchy plugin
-update` (a `git pull`) from conflicting with an edited lab.
-
-Edge pulse uses `rx_bps` when present, else endpoint RTT.
-
-## Telemetry
-
-No extra packages. SSH sysfs + `/proc/net/dev` for machines that accept BatchMode; local sysfs for this box; `curl -w` for HTTP proxies; `ip -4 neigh` + DNS timing for the LAN cluster; WoL is a raw UDP magic packet (`probe.py wol <id|mac>`). A machine-row Speedtest runs `probe.py speedtest --id <machine>`. That command measures curl throughput from `settings.speedtestUrl` or `https://files.lan/`, then tries iperf3 via SSH only if that binary is already present. iperf3 is not a dependency. `ss -tunH` socket counts ride the same BatchMode hop. Missing `ss` or SSH omits `talkers` on the machine row.
-
-Ethernet negotiated below 1000 Mbit is `link.grade: degraded` (amber on the dash).
-
-## UniFi
-
-Optional. The collector always tries `GET {settings.unifi.url}/api/system` (no auth) so a Cloud Gateway / UDM shows name + model on the dash. Clients, APs, and switches require credentials in `state_dir()/unifi-secrets.json`. Credentialed calls are HTTPS-only and always verify TLS: user CA (`settings.unifi.ca` / `UNIFI_CA` / `unifi-ca.pem`), explicit leaf SHA-256 (`settings.unifi.fingerprint` / `UNIFI_FINGERPRINT`), stored TOFU pin in `unifi-tls.json`, or the system CA store. System-CA failure on a self-signed controller TOFU-pins the leaf and fails closed on a later mismatch. Inventory `verify: false` is ignored.
-
-Dotenv (`UNIFI_KEY=...`) or JSON (`{"apiKey":"..."}`). Cookie login: `UNIFI_USER` / `UNIFI_PASS`. Env fallbacks: `UNIFI_KEY`, `UNIFI_API_KEY`, `UNIFI_USER`, `UNIFI_PASS`, `UNIFI_URL`, `UNIFI_CA`, `UNIFI_FINGERPRINT`.
-
-`snapshot.unifi` is `{ok, auth, name, model, mac, devices, clients, discover}`. `discover[]` is candidates only — the collector never writes them into `inventory.json`.
+- **Zero background UI work when closed:** `LanarchyPanel.qml` uses lazy `Ui.KeyboardPanel.content`, `AtlasView`'s `FrameAnimation` runs strictly when `visible && panelOpen && !empty`, and `SnapshotStore`'s freshness timer stops whenever the panel closes.
+- **Zero secret persistence in QML or snapshots:** Secret files require regular non-symlink owner-only `0600` permissions; credential-bearing HTTP clients install a custom `HTTPRedirectHandler` that refuses 3xx redirects; errors map to allowlisted codes; metadata redaction is recursive.
+- **Validation pipeline (`scripts/validate.sh`):**
+  1. Static Qt 6.12 / Omarchy 4.6.1 checks (zero unqualified `Color.*`, zero bare `qs` imports, zero `colors.toml` parsers, zero `Animation.Infinite`, 100% `Text.PlainText`, zero symlinks).
+  2. `i18n/*.json` schema validation.
+  3. `omarchy plugin validate .`.
+  4. Single-pass strict `qmllint` with zero warnings across every QML file.

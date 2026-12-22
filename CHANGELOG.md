@@ -8,7 +8,7 @@ The version in `manifest.json` is the single source of truth.
 Ground-up rewrite of Lanarchy (`donnie.homelab-mesh`) for **Omarchy 4.6.1** / **Qt 6.12.1**.
 
 - **Architecture & Shell Foundation:** Modular `Ui.BarWidget` (`LanarchyWidget.qml`) and `LanarchyPanel.qml` replacing the legacy 5,136-line `Panel.qml`. Zero unqualified `Color.*`, 100% `Text.PlainText`, strict `qmllint` zero warnings across all 30 QML files, zero infinite animations, and live 24-theme WCAG compliance (dark + light themes).
-- **Spatial Atlas (`1 Atlas`):** Deterministic four-band tectonic layout (`atlas/Layout.js`), single-`Shape` orthogonal hairline routing (`atlas/Routing.js`), Paired Resolver Instrument (`suji ── agree · differ ── aka`), Living Architectural Trace, zoom/fit controls, and persistent Inspector Rail.
+- **Spatial Atlas (`1 Atlas`):** Deterministic four-band tectonic layout (`atlas/Layout.js`), single-`Shape` orthogonal hairline routing (`atlas/Routing.js`), Paired Resolver Instrument (`resolver-a ── agree · differ ── resolver-b`), Living Architectural Trace, zoom/fit controls, and persistent Inspector Rail.
 - **Unified Hosts & DNS Ledger (`2 Hosts & DNS`):** Fixed-column tabular rows, live filter bar (`All`, `Attention`, `DNS Drift`, `Proxied`, `External`, `Online`, `Offline`), inline expandable `HostInspectorCard` & `DnsDiffCard`, separate `ExternalEndpointsSection`, collapsed IoT/unclassified drawer, and confirmation-gated optional Wake (`Ui.ConfirmDialog`).
 - **Sources & First-Minute Onboarding (`3 Sources`):** Read-only connector rows, quiet `OnboardingCard`, `SetupGuideSheet` referencing `0600` credential files and `cf` CLI (never deprecated `wrangler`), clean `inventory.default.json` without placeholder localhost Caddy entries, and unified `collectors/__init__.py` public exports.
 - **Pluggable Read-Only Collectors (Pure Python 3 stdlib):**
@@ -89,7 +89,7 @@ Ground-up rewrite of Lanarchy (`donnie.homelab-mesh`) for **Omarchy 4.6.1** / **
 ## 0.3.5 — 2026-09-17
 
 - ISSUES off always persists: inventory writes send `settings` even when empty (no stale `mapQuietUp` merge)
-- Map hub placement: redUltra on the router bar without also drawing Caddy as a left gateway
+- Map hub placement: gateway on the router bar without also drawing Caddy as a left gateway
 
 ## 0.3.4 — 2026-09-17
 
@@ -107,7 +107,7 @@ Ground-up rewrite of Lanarchy (`donnie.homelab-mesh`) for **Omarchy 4.6.1** / **
 ## 0.3.2 — 2026-09-17
 
 - Map: three columns — INTERNAL | ROUTER bar | EXTERNAL
-- Router bar (redUltra) shows live aggregate LAN ↓/↑ traffic; edges bend through it
+- Router bar (gateway) shows live aggregate LAN ↓/↑ traffic; edges bend through it
 - External/cloud boxes with `httpReachable` for 401/404 edges
 - Packaging: plugin root is the git repo root (marketplace `omarchy plugin add` layout)
 

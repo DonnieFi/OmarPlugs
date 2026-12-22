@@ -322,22 +322,22 @@ Item {
                 antialiasing: true
                 layer.enabled: true
                 layer.samples: 4
-                // Quiet architectural riverbed: smooth solid cubic Bezier conduits.
+                // Crisp architectural riverbed: smooth solid cubic Bezier conduits.
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: root.traceId
-                        ? Commons.Util.alpha(theme.rule, 0.42)
-                        : Commons.Util.alpha(theme.statusUp, 0.34)
-                    strokeWidth: 1.5 / root.zoom
+                        ? Commons.Util.alpha(theme.rule, 0.55)
+                        : Commons.Util.alpha(theme.statusUp, 0.54)
+                    strokeWidth: 1.8 / root.zoom
                     capStyle: ShapePath.RoundCap
                     joinStyle: ShapePath.RoundJoin
                     PathSvg { path: root.lines.filter(l => l.kind !== "slot").map(l => l.path).join(" ") }
                 }
-                // Faint dashed tether for unconnected external edge slot.
+                // Crisp dashed tether for unconnected external edge slot.
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: Commons.Util.alpha(theme.secondary, 0.28)
-                    strokeWidth: 1.2 / root.zoom
+                    strokeColor: Commons.Util.alpha(theme.secondary, 0.44)
+                    strokeWidth: 1.4 / root.zoom
                     strokeStyle: ShapePath.DashLine
                     dashPattern: [4, 6]
                     PathSvg { path: root.lines.filter(l => l.kind === "slot").map(l => l.path).join(" ") }
@@ -346,7 +346,7 @@ Item {
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: theme.accentText
-                    strokeWidth: 2.4 / root.zoom
+                    strokeWidth: 2.8 / root.zoom
                     capStyle: ShapePath.RoundCap
                     joinStyle: ShapePath.RoundJoin
                     PathSvg { path: root.trace.path }
@@ -375,8 +375,8 @@ Item {
                             required property int index
                             readonly property real t: (root.flowPhase * streamItem.speedMult + streamItem.baseOffset + index * 0.5) % 1.0
                             readonly property var sample: Routing.sampleCurve(streamItem.modelData.pts, t)
-                            readonly property real filamentLen: streamItem.isTraced ? 18 : 13
-                            readonly property real filamentH: streamItem.isTraced ? 3.0 : 2.2
+                            readonly property real filamentLen: streamItem.isTraced ? 20 : 15
+                            readonly property real filamentH: streamItem.isTraced ? 3.2 : 2.6
 
                             visible: streamItem.activeStream
                             width: filamentLen
@@ -387,7 +387,7 @@ Item {
                             rotation: sample.angle
                             antialiasing: true
                             color: streamItem.isTraced ? theme.ink : theme.statusUp
-                            opacity: sample.edgeFade * (streamItem.isTraced ? 0.92 : 0.72)
+                            opacity: sample.edgeFade * (streamItem.isTraced ? 0.96 : 0.88)
                         }
                     }
                 }

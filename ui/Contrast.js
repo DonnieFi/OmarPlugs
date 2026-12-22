@@ -164,17 +164,16 @@ function buildPalette(paperValue, inkValue, accentValue, selectedFillValue, warn
         ? compositeOver(selectedFillValue, paper)
         : compositeOver(withAlpha(ink, 0.18), paper)
 
-    const secondaryStart = compositeOver(withAlpha(ink, isLight ? 0.76 : 0.78), paper)
-    let subtleStart = compositeOver(withAlpha(ink, isLight ? 0.62 : 0.64), paper)
+    const secondaryStart = compositeOver(withAlpha(ink, isLight ? 0.82 : 0.85), paper)
+    let subtleStart = compositeOver(withAlpha(ink, isLight ? 0.68 : 0.72), paper)
     if (mutedValue) {
         const muted = compositeOver(mutedValue, paper)
         if (rgbDistance(muted, paper) >= 0.18) {
-            subtleStart = mixRgb(subtleStart, muted, 0.45)
+            subtleStart = mixRgb(subtleStart, muted, 0.35)
         }
     }
-    // Structural hairlines stay quiet but never disappear on low-contrast
-    // light themes (White, Lupine, Rosé Pine, Catppuccin Latte).
-    const hairlineStart = compositeOver(withAlpha(ink, isLight ? 0.16 : 0.14), paper)
+    // Structural hairlines stay crisp and tectonic across all 24 dark & light themes.
+    const hairlineStart = compositeOver(withAlpha(ink, isLight ? 0.22 : 0.20), paper)
 
     // Harmonize healthy green with the active Omarchy theme's accent so the
     // water-flow streams and status dots feel native to Tokyo Night, Everforest,

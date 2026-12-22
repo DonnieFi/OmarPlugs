@@ -36,18 +36,22 @@ Rectangle {
 
     color: selected ? theme.selectedFill
         : hovered ? theme.hoverFill
-        : traced ? Qt.tint(Commons.Util.alpha(theme.paper, 0.92), Commons.Util.alpha(theme.accentText, 0.14))
-        : isSlot ? Commons.Util.alpha(theme.paper, 0.65)
-        : dimmed ? Commons.Util.alpha(theme.paper, 0.55)
-        : Qt.tint(Commons.Util.alpha(theme.paper, 0.90), theme.subtleSurface)
-    border.width: activeFocus ? 2 : (selected || hovered || traced ? 1.5 : 1)
+        : traced ? Qt.tint(Commons.Util.alpha(theme.paper, 0.95), Commons.Util.alpha(theme.accentText, 0.18))
+        : isSlot ? Commons.Util.alpha(theme.paper, 0.78)
+        : dimmed ? Commons.Util.alpha(theme.paper, 0.62)
+        : Qt.tint(
+            Commons.Util.alpha(theme.paper, 0.94),
+            Commons.Util.alpha(theme.ink, theme.isLight ? 0.04 : 0.09)
+        )
+    border.width: activeFocus ? 2 : (selected || hovered || traced ? 1.8 : 1.2)
     border.color: activeFocus || selected ? theme.accentOnSelected
-        : hovered || traced ? Commons.Util.alpha(theme.accentText, 0.80)
-        : isSlot ? Commons.Util.alpha(theme.secondary, 0.45)
-        : dimmed ? Commons.Util.alpha(theme.rule, 0.35)
-        : isHealthy ? Commons.Util.alpha(theme.statusUp, 0.38)
-        : isCore ? Commons.Util.alpha(theme.ink, 0.28)
-        : theme.rule
+        : hovered || traced ? theme.accentText
+        : isSlot ? Commons.Util.alpha(theme.secondary, 0.62)
+        : dimmed ? Commons.Util.alpha(theme.rule, 0.45)
+        : isGear ? Commons.Util.alpha(theme.accentText, 0.62)
+        : isHealthy ? Commons.Util.alpha(theme.statusUp, 0.58)
+        : isCore ? Commons.Util.alpha(theme.ink, 0.44)
+        : Commons.Util.alpha(theme.ink, theme.isLight ? 0.30 : 0.28)
 
     Behavior on opacity {
         NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
@@ -77,10 +81,10 @@ Rectangle {
         color: card.selected || card.traced ? card.theme.accentText
             : card.status === "down" ? card.theme.statusDown
             : card.status === "drift" || card.status === "degraded" ? card.theme.statusCaution
-            : card.isGear ? Commons.Util.alpha(card.theme.accentText, 0.56)
-            : card.isHealthy ? Commons.Util.alpha(card.theme.statusUp, 0.58)
+            : card.isGear ? Commons.Util.alpha(card.theme.accentText, 0.86)
+            : card.isHealthy ? Commons.Util.alpha(card.theme.statusUp, 0.86)
             : card.node.kind === "external" ? card.theme.accentText
-            : Commons.Util.alpha(card.theme.ink, 0.28)
+            : Commons.Util.alpha(card.theme.ink, 0.42)
     }
 
     HoverHandler { id: hover }

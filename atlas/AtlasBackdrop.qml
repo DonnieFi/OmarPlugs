@@ -77,24 +77,24 @@ Item {
             const cy = Math.max(h * 0.18, Math.min(h * 0.65, root.fieldOffsetY + root.coreY * root.zoom))
             const rad = Math.max(w, h) * 0.68
             const focal = ctx.createRadialGradient(cx, cy, 12, cx, cy, rad)
-            focal.addColorStop(0.0, String(Commons.Util.alpha(accent, isLight ? 0.09 : 0.14)))
-            focal.addColorStop(0.38, String(Commons.Util.alpha(healthy, isLight ? 0.04 : 0.06)))
-            focal.addColorStop(0.75, "transparent")
-            focal.addColorStop(1.0, String(Commons.Util.alpha(isLight ? ink : "#000000", isLight ? 0.03 : 0.24)))
+            focal.addColorStop(0.0, String(Commons.Util.alpha(accent, isLight ? 0.11 : 0.17)))
+            focal.addColorStop(0.40, String(Commons.Util.alpha(healthy, isLight ? 0.05 : 0.08)))
+            focal.addColorStop(0.76, "transparent")
+            focal.addColorStop(1.0, String(Commons.Util.alpha(isLight ? ink : "#000000", isLight ? 0.05 : 0.34)))
             ctx.fillStyle = focal
             ctx.fillRect(0, 0, w, h)
 
             // 2. Subtle top architectural mist gradient (echoes Omarchy EdgeMist).
             const topWash = ctx.createLinearGradient(0, 0, 0, Math.min(120, h * 0.35))
-            topWash.addColorStop(0.0, String(Commons.Util.alpha(accent, isLight ? 0.05 : 0.07)))
+            topWash.addColorStop(0.0, String(Commons.Util.alpha(accent, isLight ? 0.06 : 0.09)))
             topWash.addColorStop(1.0, "transparent")
             ctx.fillStyle = topWash
             ctx.fillRect(0, 0, w, Math.min(120, h * 0.35))
 
             // 3. Japanese drafting paper dot & micro-crosshair grid (32px pitch).
             const step = 32
-            ctx.fillStyle = String(Commons.Util.alpha(ink, isLight ? 0.09 : 0.06))
-            ctx.strokeStyle = String(Commons.Util.alpha(ink, isLight ? 0.13 : 0.09))
+            ctx.fillStyle = String(Commons.Util.alpha(ink, isLight ? 0.14 : 0.11))
+            ctx.strokeStyle = String(Commons.Util.alpha(ink, isLight ? 0.20 : 0.16))
             ctx.lineWidth = 1
             for (let gx = step; gx < w; gx += step) {
                 const majorX = (Math.round(gx / step) % 4) === 0
@@ -108,7 +108,7 @@ Item {
                         ctx.lineTo(gx + 0.5, gy + 4.5)
                         ctx.stroke()
                     } else {
-                        ctx.fillRect(gx, gy, 1.2, 1.2)
+                        ctx.fillRect(gx, gy, 1.3, 1.3)
                     }
                 }
             }
@@ -120,9 +120,9 @@ Item {
                 ctx.beginPath()
                 ctx.strokeStyle = String(Commons.Util.alpha(
                     rIdx % 2 === 0 ? accent : healthy,
-                    (isLight ? 0.09 : 0.075) * (1 - rIdx * 0.16)
+                    (isLight ? 0.14 : 0.13) * (1 - rIdx * 0.15)
                 ))
-                ctx.lineWidth = 1
+                ctx.lineWidth = 1.1
                 ctx.arc(cx, cy, r, 0, Math.PI * 2)
                 ctx.stroke()
             }
@@ -135,8 +135,8 @@ Item {
                 const lineY = Math.round(root.fieldOffsetY + (tier.y - 10) * root.zoom) + 0.5
                 if (lineY < 10 || lineY > h - 10) continue
                 ctx.beginPath()
-                ctx.setLineDash([2, 6])
-                ctx.strokeStyle = String(Commons.Util.alpha(ink, isLight ? 0.10 : 0.08))
+                ctx.setLineDash([3, 6])
+                ctx.strokeStyle = String(Commons.Util.alpha(ink, isLight ? 0.16 : 0.14))
                 ctx.lineWidth = 1
                 ctx.moveTo(14, lineY)
                 ctx.lineTo(w - 14, lineY)
@@ -159,9 +159,10 @@ Item {
             textFormat: Text.PlainText
             text: modelData.code + "  " + modelData.label
             font.family: root.fontFamily
-            font.pixelSize: Math.max(9, root.theme.fontCaption - 1)
-            font.letterSpacing: 1.1
-            color: Commons.Util.alpha(root.theme.subtle, 0.72)
+            font.pixelSize: Math.max(10, root.theme.fontCaption)
+            font.weight: Font.Medium
+            font.letterSpacing: 1.2
+            color: Commons.Util.alpha(root.theme.secondary, 0.90)
         }
     }
 }

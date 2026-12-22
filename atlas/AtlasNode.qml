@@ -36,10 +36,10 @@ Rectangle {
 
     color: selected ? theme.selectedFill
         : hovered ? theme.hoverFill
-        : traced ? Commons.Util.alpha(theme.accentText, 0.11)
-        : isSlot ? "transparent"
-        : dimmed ? "transparent"
-        : theme.subtleSurface
+        : traced ? Qt.tint(Commons.Util.alpha(theme.paper, 0.92), Commons.Util.alpha(theme.accentText, 0.14))
+        : isSlot ? Commons.Util.alpha(theme.paper, 0.65)
+        : dimmed ? Commons.Util.alpha(theme.paper, 0.55)
+        : Qt.tint(Commons.Util.alpha(theme.paper, 0.90), theme.subtleSurface)
     border.width: activeFocus ? 2 : (selected || hovered || traced ? 1.5 : 1)
     border.color: activeFocus || selected ? theme.accentOnSelected
         : hovered || traced ? Commons.Util.alpha(theme.accentText, 0.80)

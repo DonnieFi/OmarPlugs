@@ -86,8 +86,32 @@ function routes(s, nodes) {
     const gateway = s.gateway || nodes.find(n => n.id === ((s.meta || {}).networkScope || {}).gatewayHostId)
     const extSlot = nodes.find(n => n.kind === "external-slot")
     if (extSlot && gateway) link(extSlot.id, gateway.id, "slot")
-    if (gateway) for (const n of nodes)
-        if (n.band === 1 || n.band === 2 || n.band === 3) link(gateway.id, n.id, n.band === 2 ? "infra" : "lan")
+    const gearNodes = nodes.filter(n => n.band === 2)
+    function nearestGear(targetNode) {
+        if (!gearNodes.length) return null
+        const tx = targetNode.x + targetNode.width / 2
+        let best = gearNodes[0]
+        let bestDist = Math.abs((best.x + best.width / 2) - tx)
+        for (let i = 1; i < gearNodes.length; i++) {
+            const d = Math.abs((gearNodes[i].x + gearNodes[i].width / 2) - tx)
+            if (d < bestDist) {
+                best = gearNodes[i]
+                bestDist = d
+            }
+        }
+        return best
+    }
+    if (gateway) {
+        for (const n of nodes) {
+            if (n.band === 1) link(gateway.id, n.id, "lan")
+            else if (n.band === 2) link(gateway.id, n.id, "infra")
+            else if (n.band === 3) {
+                const parent = nearestGear(n)
+                if (parent) link(parent.id, n.id, "lan")
+                else link(gateway.id, n.id, "lan")
+            }
+        }
+    }
     for (const e of s.externalEndpoints || []) {
         link(e.id, e.originHostId, "service")
         for (const u of e.upstreams || []) link(e.id, u.backendHostId, "service")
@@ -100,7 +124,8 @@ function routes(s, nodes) {
     return lines
 }
 
-// Walk upstream and downstream independently so siblings never become descendants.
+// Walk upstream and downstream along infrastructure & service hierarchy so
+// selecting any host traces cleanly all the way up through Network Gear -> Gateway!
 function trace(lines, id) {
     const active = Object.create(null), paths = [], activeLines = Object.create(null)
     if (id) active[id] = true
@@ -115,13 +140,25 @@ function trace(lines, id) {
             if (!paths.includes(l.path)) paths.push(l.path)
         }
     }
+    // Walk upstream through infra/lan (Host -> Network Gear -> Gateway)
+    const upQueue = id ? [id] : []
+    for (let i = 0; i < upQueue.length; i++) {
+        for (const l of lines) {
+            if ((l.kind === "lan" || l.kind === "infra") && l.b === upQueue[i]) {
+                active[l.a] = active[l.b] = true
+                activeLines[l.idx] = true
+                if (!paths.includes(l.path)) paths.push(l.path)
+                if (!upQueue.includes(l.a)) upQueue.push(l.a)
+            }
+        }
+    }
     const branch = Object.assign({}, active)
     for (const l of lines) {
         if ((l.kind === "dns" && (branch[l.a] || id === l.b)) ||
             ((l.kind === "lan" || l.kind === "infra" || l.kind === "slot") && (id === l.a || id === l.b))) {
             active[l.a] = active[l.b] = true
             activeLines[l.idx] = true
-            paths.push(l.path)
+            if (!paths.includes(l.path)) paths.push(l.path)
         }
     }
     return {active, activeLines, path: paths.join(" ")}

@@ -20,7 +20,8 @@ Item {
             name: "Connector manifest (sources.json)",
             access: "Define non-secret connector endpoints in ~/.local/state/lanarchy/sources.json. Passwords and API tokens ALWAYS stay in separate 0600 secret files below.",
             commands: [
-                "cat > ~/.local/state/lanarchy/sources.json <<'EOF'\n{\n  \"pihole\": [{\"id\":\"suji\",\"name\":\"suji\",\"url\":\"http://192.168.1.7\",\"resolverIp\":\"192.168.1.7\"}, {\"id\":\"aka\",\"name\":\"aka\",\"url\":\"http://192.168.1.11\",\"resolverIp\":\"192.168.1.11\"}],\n  \"caddy\": [{\"endpoint\":\"ssh://user@192.168.1.92\",\"proxyHostIp\":\"192.168.1.92\"}],\n  \"unifi\": {\"url\":\"https://192.168.1.1\"},\n  \"cloudflare\": {\"enabled\":true,\"includeTunnels\":true}\n}\nEOF"
+                "install -d -m 700 ~/.local/state/lanarchy",
+                "cat > ~/.local/state/lanarchy/sources.json <<'EOF'\n{\n  \"pihole\": [{\"id\":\"suji\",\"name\":\"suji\",\"url\":\"https://192.168.1.7\",\"resolverIp\":\"192.168.1.7\",\"tofu\":true}, {\"id\":\"aka\",\"name\":\"aka\",\"url\":\"https://192.168.1.11\",\"resolverIp\":\"192.168.1.11\",\"tofu\":true}],\n  \"caddy\": [{\"endpoint\":\"ssh://user@192.168.1.92\",\"proxyHostIp\":\"192.168.1.92\"}],\n  \"unifi\": {\"url\":\"https://192.168.1.1\"},\n  \"cloudflare\": {\"enabled\":true,\"includeTunnels\":true}\n}\nEOF"
             ]
         },
         {

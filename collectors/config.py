@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,7 @@ from collectors.traefik import TraefikProxyProvider
 from collectors.unifi_v1 import create_unifi_v1_providers
 
 DEFAULT_SOURCES_FILENAME = "sources.json"
+MAX_CONFIG_BYTES = 262_144  # 256 KiB ceiling for non-secret config reads
 
 
 def default_sources_config_path() -> Path:
@@ -44,17 +46,37 @@ def default_sources_config_path() -> Path:
     return plugin_paths.state_dir_path() / DEFAULT_SOURCES_FILENAME
 
 
+def _read_bounded_json(path: Path, max_bytes: int = MAX_CONFIG_BYTES) -> dict[str, Any]:
+    """Open a regular non-symlink file via O_NOFOLLOW, read at most max_bytes, parse dict."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return {}
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return {}
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def load_sources_config(path: Path | None = None) -> dict[str, Any]:
     """Load optional ``sources.json`` safely; returns ``{}`` when absent or invalid."""
     cfg_path = Path(path) if path is not None else default_sources_config_path()
-    try:
-        if not cfg_path.exists() or cfg_path.is_symlink():
-            return {}
-        raw = cfg_path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return _read_bounded_json(cfg_path)
 
 
 def _as_list(value: Any) -> list[dict[str, Any]]:
@@ -90,13 +112,7 @@ def _detect_legacy_unifi_config() -> tuple[dict[str, Any] | None, Path | None]:
     secrets = _state_file("unifi-secrets.json")
     if not secrets.exists() or secrets.is_symlink():
         return None, None
-    try:
-        inv_path = plugin_paths.inventory_path()
-        if inv_path.is_symlink() or not inv_path.exists():
-            return None, None
-        inv = json.loads(inv_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        inv = {}
+    inv = _read_bounded_json(plugin_paths.inventory_path(), max_bytes=2 * 1024 * 1024)
     settings = inv.get("settings") if isinstance(inv, dict) else None
     unifi_cfg = settings.get("unifi") if isinstance(settings, dict) else None
     if isinstance(unifi_cfg, dict) and unifi_cfg.get("url"):

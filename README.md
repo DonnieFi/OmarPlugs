@@ -82,8 +82,8 @@ Lanarchy never embeds credentials in QML, snapshots, or configuration files. Non
 ```json
 {
   "pihole": [
-    { "id": "suji", "name": "suji", "url": "http://192.168.1.7", "resolverIp": "192.168.1.7" },
-    { "id": "aka", "name": "aka", "url": "http://192.168.1.11", "resolverIp": "192.168.1.11" }
+    { "id": "suji", "name": "suji", "url": "https://192.168.1.7", "resolverIp": "192.168.1.7", "tofu": true },
+    { "id": "aka", "name": "aka", "url": "https://192.168.1.11", "resolverIp": "192.168.1.11", "tofu": true }
   ],
   "caddy": [
     { "endpoint": "ssh://user@192.168.1.92", "proxyHostIp": "192.168.1.92" }
@@ -93,9 +93,10 @@ Lanarchy never embeds credentials in QML, snapshots, or configuration files. Non
 }
 ```
 
-Create owner-only `0600` secret files (example for Pi-hole v6):
+Create the private `0700` state directory and owner-only `0600` secret files (example for Pi-hole v6):
 
 ```bash
+install -d -m 700 ~/.local/state/lanarchy
 install -m 600 /dev/null ~/.local/state/lanarchy/pihole-secrets.json
 printf '%s\n' '{"pihole:suji":{"password":"<app-password>"},"pihole:aka":{"password":"<app-password>"}}' > ~/.local/state/lanarchy/pihole-secrets.json
 ```

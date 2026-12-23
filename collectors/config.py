@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 from pathlib import Path
 from typing import Any
@@ -105,6 +104,11 @@ def _is_enabled(item: dict[str, Any]) -> bool:
     if isinstance(val, bool):
         return val
     return str(val).strip().lower() not in ("false", "0", "no", "off")
+
+
+def _is_explicitly_enabled(item: dict[str, Any]) -> bool:
+    """Require an explicit boolean ``"enabled": true`` opt-in."""
+    return item.get("enabled") is True
 
 
 def _detect_legacy_unifi_config() -> tuple[dict[str, Any] | None, Path | None]:
@@ -256,45 +260,35 @@ def build_configured_registry(
             registry.register(net_p)
             registry.register(dns_p)
 
-    # 4. External edge providers: Cloudflare (cf CLI), Modal, Tailscale
+    # 4. External edge & overlay providers: STRICTLY opt-in via explicit
+    # ``"enabled": true`` in sources.json. Never auto-detected or probed on
+    # default startup so Lanarchy never accesses third-party cloud accounts
+    # (Cloudflare, Modal, Tailscale) before the user explicitly enables them.
     cf_cfg = cfg.get("cloudflare")
-    if isinstance(cf_cfg, dict):
-        if _is_enabled(cf_cfg):
-            registry.register(
-                CloudflareExternalProvider(
-                    profile=str(cf_cfg["profile"]) if cf_cfg.get("profile") else None,
-                    include_tunnels=bool(cf_cfg.get("includeTunnels", True)),
-                    include_pages=bool(cf_cfg.get("includePages", False)),
-                    secrets_path=_expand_path(cf_cfg.get("secretsPath")) or (state / "cloudflare-secrets.json"),
-                    account_id=str(cf_cfg["accountId"]) if cf_cfg.get("accountId") else None,
-                    workers_subdomain=str(cf_cfg["workersSubdomain"]) if cf_cfg.get("workersSubdomain") else None,
-                )
+    if isinstance(cf_cfg, dict) and _is_explicitly_enabled(cf_cfg):
+        registry.register(
+            CloudflareExternalProvider(
+                profile=str(cf_cfg["profile"]) if cf_cfg.get("profile") else None,
+                include_tunnels=bool(cf_cfg.get("includeTunnels", True)),
+                include_pages=bool(cf_cfg.get("includePages", False)),
+                secrets_path=_expand_path(cf_cfg.get("secretsPath")) or (state / "cloudflare-secrets.json"),
+                account_id=str(cf_cfg["accountId"]) if cf_cfg.get("accountId") else None,
+                workers_subdomain=str(cf_cfg["workersSubdomain"]) if cf_cfg.get("workersSubdomain") else None,
             )
-    elif auto_detect:
-        cf_probe = CloudflareExternalProvider(secrets_path=state / "cloudflare-secrets.json")
-        if cf_probe.probe().get("available"):
-            registry.register(cf_probe)
+        )
 
     modal_cfg = cfg.get("modal")
-    if isinstance(modal_cfg, dict):
-        if _is_enabled(modal_cfg):
-            registry.register(
-                ModalExternalProvider(
-                    environment=str(modal_cfg["environment"]) if modal_cfg.get("environment") else None,
-                    modal_toml_path=_expand_path(modal_cfg.get("modalTomlPath")),
-                    include_stopped=bool(modal_cfg.get("includeStopped", False)),
-                )
+    if isinstance(modal_cfg, dict) and _is_explicitly_enabled(modal_cfg):
+        registry.register(
+            ModalExternalProvider(
+                environment=str(modal_cfg["environment"]) if modal_cfg.get("environment") else None,
+                modal_toml_path=_expand_path(modal_cfg.get("modalTomlPath")),
+                include_stopped=bool(modal_cfg.get("includeStopped", False)),
             )
-    elif auto_detect:
-        modal_toml = Path.home() / ".modal.toml"
-        if shutil.which("modal") or modal_toml.exists():
-            registry.register(ModalExternalProvider())
+        )
 
     ts_cfg = cfg.get("tailscale")
-    if isinstance(ts_cfg, dict):
-        if _is_enabled(ts_cfg):
-            registry.register(TailscaleOverlayProvider())
-    elif auto_detect and shutil.which("tailscale"):
+    if isinstance(ts_cfg, dict) and _is_explicitly_enabled(ts_cfg):
         registry.register(TailscaleOverlayProvider())
 
     return registry

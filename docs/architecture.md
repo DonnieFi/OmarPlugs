@@ -79,7 +79,7 @@ collectors/
   external.py               Cloudflare (cf CLI / v4 API), Modal (0600 ~/.modal.toml), Tailscale overlay providers
   incidents.py              Hysteresis incident engine with confirmed recovery & outage suppression
   history_v3.py             Cadence-aware 24h latency/availability ring buffer
-  config.py                 Non-secret sources.json loader + safe auto-detection
+  config.py                 Non-secret opt-in sources.json loader
   snapshot.py               Snapshot v3 graph builder, invariant validator, and atomic writer
 ```
 

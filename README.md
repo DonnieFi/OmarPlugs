@@ -69,7 +69,7 @@ Press `1`, `2`, `3` to move seamlessly between views — selecting a host or DNS
 
 ## Optional Read-Only Connectors
 
-Lanarchy never embeds credentials in QML, snapshots, or configuration files. Non-secret connector definitions live in **`~/.local/state/lanarchy/sources.json`**; credentials live exclusively in owner-only **`0600`** secret files (verified with `O_NOFOLLOW` and mode checks) or native CLI auth sessions.
+Lanarchy never embeds credentials in QML, snapshots, or configuration files, and never queries external cloud accounts (Cloudflare, Modal, Tailscale) on default startup. Every optional connector must be explicitly enabled in **`~/.local/state/lanarchy/sources.json`** (for external/overlay connectors, explicit `"enabled": true`); credentials live exclusively in owner-only **`0600`** secret files (verified with `O_NOFOLLOW` and mode checks) or native CLI auth sessions.
 
 | Category | Supported Connectors | Auth / Secret Convention |
 |---|---|---|

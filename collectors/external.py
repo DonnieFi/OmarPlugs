@@ -590,6 +590,10 @@ class CloudflareExternalProvider(ExternalProvider):
         )
 
     def _load_api_credentials(self) -> tuple[str, str]:
+        """Load optional Cloudflare v4 API fallback strictly from the 0600 secrets file.
+
+        Never silently harvests ambient shell environment variables.
+        """
         path = self._secrets_path or default_cloudflare_secrets_path()
         secrets = load_private_secrets(path)
         token = (
@@ -597,7 +601,6 @@ class CloudflareExternalProvider(ExternalProvider):
             or secrets.get("api_token")
             or secrets.get("token")
             or secrets.get("CLOUDFLARE_API_TOKEN")
-            or os.environ.get("CLOUDFLARE_API_TOKEN")
             or ""
         ).strip()
         acct = (
@@ -605,7 +608,6 @@ class CloudflareExternalProvider(ExternalProvider):
             or secrets.get("accountId")
             or secrets.get("account_id")
             or secrets.get("CLOUDFLARE_ACCOUNT_ID")
-            or os.environ.get("CLOUDFLARE_ACCOUNT_ID")
             or ""
         ).strip()
         return token, acct
